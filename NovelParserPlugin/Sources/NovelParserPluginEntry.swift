@@ -32,7 +32,7 @@ public final class GnoixNovelParserPlugin: NSObject, GnoixModuleRegistrar {
     }
 }
 
-private struct NovelParserModule: GnoixModule {
+private final class NovelParserModule: GnoixModule {
     static let descriptor = GnoixModuleDescriptor(
         id: "novelparser",
         title: "小说解析",
