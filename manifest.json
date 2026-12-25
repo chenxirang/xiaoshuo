@@ -1,0 +1,8 @@
+{
+  "id": "novelparser",
+  "name": "小说解析",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "entryClass": "GnoixNovelParserPlugin",
+  "binaryPath": "NovelParserPlugin.framework/NovelParserPlugin"
+}

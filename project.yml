@@ -1,0 +1,47 @@
+name: NovelParserPlugin
+options:
+  bundleIdPrefix: cn.gnoix.plugin
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    SWIFT_VERSION: "5.0"
+    BUILD_LIBRARY_FOR_DISTRIBUTION: YES
+    ENABLE_BITCODE: NO
+    CODE_SIGNING_ALLOWED: NO
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: NO
+
+targets:
+  NovelParserPlugin:
+    type: framework
+    platform: iOS
+    sources:
+      - path: NovelParserPlugin/Sources
+    info:
+      path: NovelParserPlugin/Info.plist
+      properties:
+        CFBundleDisplayName: 小说解析
+        GnoixPluginID: novelparser
+        GnoixPluginName: 小说解析
+        GnoixPluginAPIVersion: 1
+        GnoixPluginEntryClass: GnoixNovelParserPlugin
+    settings:
+      base:
+        PRODUCT_NAME: NovelParserPlugin
+        PRODUCT_BUNDLE_IDENTIFIER: cn.gnoix.plugin.novelparser
+        DEFINES_MODULE: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @loader_path/Frameworks"
+        FRAMEWORK_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/Vendor"
+        OTHER_LDFLAGS: "$(inherited) -ObjC"
+    dependencies:
+      - framework: Vendor/GnoixPluginKit.framework
+        embed: false
+        link: true
+      - sdk: SwiftUI.framework
+      - sdk: UIKit.framework
+      - sdk: WebKit.framework
