@@ -15,24 +15,42 @@ jobs:
 
       - name: Select latest Xcode
         run: |
-          echo "Available Xcode versions:"
           ls -d /Applications/Xcode*.app || true
           xcodebuild -version
 
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Clone Gnoix host repo to build GnoixPluginKit.framework
+      - name: Clone Gnoix host repo
         run: |
+          rm -rf /tmp/Gnoix
           git clone --depth 1 https://github.com/oilycn/Gnoix.git /tmp/Gnoix
-          ls -la /tmp/Gnoix/PluginKit
+          echo "=== PluginKit 目录内容 ==="
+          find /tmp/Gnoix/PluginKit -maxdepth 3
+          echo "=== Gnoix.xcodeproj Schemes ==="
+          xcodebuild -project /tmp/Gnoix/Gnoix.xcodeproj -list || true
 
       - name: Build ABI-stable GnoixPluginKit.framework
         run: |
-          mkdir -p Vendor
-          if [ -d "/tmp/Gnoix/PluginKit/GnoixPluginKit.xcodeproj" ]; then
+          mkdir -p Vendor /tmp/gnoix_sdk_build
+
+          # 方式 1：优先使用主工程 Gnoix.xcodeproj 中的 GnoixPluginKit scheme 或 target
+          if xcodebuild -project /tmp/Gnoix/Gnoix.xcodeproj -list 2>/dev/null | grep -q "GnoixPluginKit"; then
+            echo "Building GnoixPluginKit from Gnoix.xcodeproj..."
             xcodebuild \
-              -project /tmp/Gnoix/PluginKit/GnoixPluginKit.xcodeproj \
+              -project /tmp/Gnoix/Gnoix.xcodeproj \
+              -target GnoixPluginKit \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              ARCHS=arm64 \
+              ONLY_ACTIVE_ARCH=NO \
+              BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
+              CODE_SIGNING_ALLOWED=NO \
+              SYMROOT=/tmp/gnoix_sdk_build \
+              build || \
+            xcodebuild \
+              -project /tmp/Gnoix/Gnoix.xcodeproj \
               -scheme GnoixPluginKit \
               -configuration Release \
               -sdk iphoneos \
@@ -43,27 +61,59 @@ jobs:
               CODE_SIGNING_ALLOWED=NO \
               SYMROOT=/tmp/gnoix_sdk_build \
               build
-            cp -R /tmp/gnoix_sdk_build/Release-iphoneos/GnoixPluginKit.framework Vendor/
-          elif [ -f "/tmp/Gnoix/PluginKit/Package.swift" ]; then
-            echo "Found Swift Package in PluginKit/"
-            # 若上游为 SwiftPM 包，改用主工程构建 GnoixPluginKit
-            cd /tmp/Gnoix && (command -v pod >/dev/null || brew install cocoapods) && pod install
+          fi
+
+          # 方式 2：若上面未产出 framework，直接从 PluginKit/ 源码用 XcodeGen 构建 ABI 稳定框架
+          if [ ! -d "/tmp/gnoix_sdk_build/Release-iphoneos/GnoixPluginKit.framework" ]; then
+            echo "Fallback: building GnoixPluginKit.framework directly from PluginKit sources..."
+            mkdir -p /tmp/gnoix_pk_proj
+            find /tmp/Gnoix/PluginKit -name "*.swift" -o -name "*.h" -o -name "*.m" | sort
+            cat > /tmp/gnoix_pk_proj/project.yml << 'EOF'
+          name: GnoixPluginKit
+          options:
+            deploymentTarget:
+              iOS: "16.0"
+          settings:
+            base:
+              IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+              SWIFT_VERSION: "5.0"
+              BUILD_LIBRARY_FOR_DISTRIBUTION: YES
+              DEFINES_MODULE: YES
+              CODE_SIGNING_ALLOWED: NO
+              ARCHS: arm64
+              ONLY_ACTIVE_ARCH: NO
+          targets:
+            GnoixPluginKit:
+              type: framework
+              platform: iOS
+              sources:
+                - path: /tmp/Gnoix/PluginKit
+                  excludes:
+                    - "**/*.md"
+                    - "**/LICENSE"
+              settings:
+                base:
+                  PRODUCT_NAME: GnoixPluginKit
+                  PRODUCT_BUNDLE_IDENTIFIER: cn.oily.gnoix.pluginkit
+                  GENERATE_INFOPLIST_FILE: YES
+          EOF
+            (cd /tmp/gnoix_pk_proj && xcodegen generate)
             xcodebuild \
-              -workspace /tmp/Gnoix/Gnoix.xcworkspace \
+              -project /tmp/gnoix_pk_proj/GnoixPluginKit.xcodeproj \
               -scheme GnoixPluginKit \
               -configuration Release \
               -sdk iphoneos \
               -destination 'generic/platform=iOS' \
               ARCHS=arm64 \
+              ONLY_ACTIVE_ARCH=NO \
               BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
               CODE_SIGNING_ALLOWED=NO \
               SYMROOT=/tmp/gnoix_sdk_build \
               build
-            cp -R /tmp/gnoix_sdk_build/Release-iphoneos/GnoixPluginKit.framework Vendor/
-          else
-            echo "::error::未在 PluginKit/ 中找到 GnoixPluginKit.xcodeproj 或 Package.swift，请检查上游目录结构"
-            exit 1
           fi
+
+          cp -R /tmp/gnoix_sdk_build/Release-iphoneos/GnoixPluginKit.framework Vendor/
+          ls -la Vendor/GnoixPluginKit.framework
 
       - name: Generate NovelParserPlugin.xcodeproj
         run: xcodegen generate
