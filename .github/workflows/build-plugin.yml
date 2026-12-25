@@ -30,7 +30,7 @@ jobs:
           git clone --depth 1 https://github.com/oilycn/Gnoix.git /tmp/Gnoix
           cd /tmp/Gnoix
           pod install || pod install --repo-update
-          grep -rn "protocol GnoixPluginEntryPoint" -A 20 /tmp/Gnoix/PluginKit/ || true
+
 
       - name: Build ABI-stable GnoixPluginKit.framework
         run: |
@@ -62,6 +62,7 @@ jobs:
           set -e
           echo "Found SDK framework: $PK_FW"
           cp -R "$PK_FW" Vendor/
+          # 同步 Kingfisher 等依赖 framework 搜索路径（仅链接用，不打进插件包）
           find /tmp/gnoix_sdk_build -maxdepth 4 -name "*.framework" -type d | grep -v "GnoixPluginKit.framework" | while read fw; do
             cp -R "$fw" Vendor/ 2>/dev/null || true
           done
