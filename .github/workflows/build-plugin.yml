@@ -30,6 +30,7 @@ jobs:
           git clone --depth 1 https://github.com/oilycn/Gnoix.git /tmp/Gnoix
           cd /tmp/Gnoix
           pod install || pod install --repo-update
+          grep -rn "protocol GnoixPluginEntryPoint" -A 20 /tmp/Gnoix/PluginKit/ || true
 
       - name: Build ABI-stable GnoixPluginKit.framework
         run: |
