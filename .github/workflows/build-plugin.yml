@@ -18,25 +18,27 @@ jobs:
           ls -d /Applications/Xcode*.app || true
           xcodebuild -version
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen & CocoaPods
+        run: |
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          command -v pod >/dev/null 2>&1 || brew install cocoapods
+          pod --version
 
-      - name: Clone Gnoix host repo
+      - name: Clone Gnoix host repo & install Pods
         run: |
           rm -rf /tmp/Gnoix
           git clone --depth 1 https://github.com/oilycn/Gnoix.git /tmp/Gnoix
-          echo "=== PluginKit 目录内容 ==="
-          find /tmp/Gnoix/PluginKit -maxdepth 3
+          cd /tmp/Gnoix
+          pod install || pod install --repo-update
 
       - name: Build ABI-stable GnoixPluginKit.framework
         run: |
           set +e
           mkdir -p Vendor /tmp/gnoix_sdk_build
 
-          # 方式 1：使用主工程 Gnoix.xcodeproj 构建 GnoixPluginKit
           xcodebuild \
-            -project /tmp/Gnoix/Gnoix.xcodeproj \
-            -target GnoixPluginKit \
+            -workspace /tmp/Gnoix/Gnoix.xcworkspace \
+            -scheme GnoixPluginKit \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
@@ -46,74 +48,23 @@ jobs:
             SWIFT_STRICT_CONCURRENCY=minimal \
             CODE_SIGNING_ALLOWED=NO \
             SYMROOT=/tmp/gnoix_sdk_build \
-            build > /tmp/sdk_target.log 2>&1
+            build > /tmp/sdk_build.log 2>&1
           RC=$?
-          if [ $RC -ne 0 ] || [ ! -d "/tmp/gnoix_sdk_build/Release-iphoneos/GnoixPluginKit.framework" ]; then
-            echo "=== Gnoix.xcodeproj -target 日志中的 error 行 ==="
-            grep -nE "error:" /tmp/sdk_target.log | head -n 40 || tail -n 40 /tmp/sdk_target.log
-          fi
 
-          # 方式 2：直接从 PluginKit/ 源码用 XcodeGen 构建（避开宿主工程脚本与依赖问题）
-          if [ ! -d "/tmp/gnoix_sdk_build/Release-iphoneos/GnoixPluginKit.framework" ]; then
-            echo "=== Fallback: 直接从 PluginKit/ 源码构建 GnoixPluginKit.framework ==="
-            rm -rf /tmp/gnoix_pk_proj /tmp/gnoix_sdk_build/*
-            mkdir -p /tmp/gnoix_pk_proj
-            cat > /tmp/gnoix_pk_proj/project.yml << 'EOF'
-          name: GnoixPluginKit
-          options:
-            deploymentTarget:
-              iOS: "16.0"
-          settings:
-            base:
-              IPHONEOS_DEPLOYMENT_TARGET: "16.0"
-              SWIFT_VERSION: "5.0"
-              BUILD_LIBRARY_FOR_DISTRIBUTION: YES
-              SWIFT_STRICT_CONCURRENCY: minimal
-              DEFINES_MODULE: YES
-              CODE_SIGNING_ALLOWED: NO
-              ARCHS: arm64
-              ONLY_ACTIVE_ARCH: NO
-          targets:
-            GnoixPluginKit:
-              type: framework
-              platform: iOS
-              sources:
-                - path: /tmp/Gnoix/PluginKit
-                  excludes:
-                    - "**/*.md"
-                    - "**/LICENSE"
-                    - "**/*.plist"
-              settings:
-                base:
-                  PRODUCT_NAME: GnoixPluginKit
-                  PRODUCT_BUNDLE_IDENTIFIER: cn.oily.gnoix.pluginkit
-                  GENERATE_INFOPLIST_FILE: YES
-          EOF
-            (cd /tmp/gnoix_pk_proj && xcodegen generate)
-            xcodebuild \
-              -project /tmp/gnoix_pk_proj/GnoixPluginKit.xcodeproj \
-              -scheme GnoixPluginKit \
-              -configuration Release \
-              -sdk iphoneos \
-              -destination 'generic/platform=iOS' \
-              ARCHS=arm64 \
-              ONLY_ACTIVE_ARCH=NO \
-              BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
-              SWIFT_STRICT_CONCURRENCY=minimal \
-              CODE_SIGNING_ALLOWED=NO \
-              SYMROOT=/tmp/gnoix_sdk_build \
-              build > /tmp/sdk_fallback.log 2>&1
-            RC2=$?
-            if [ $RC2 -ne 0 ]; then
-              echo "=== Fallback 日志中的 error 行 ==="
-              grep -nE "error:" /tmp/sdk_fallback.log | head -n 50 || tail -n 50 /tmp/sdk_fallback.log
-              exit $RC2
-            fi
+          PK_FW=$(find /tmp/gnoix_sdk_build -maxdepth 4 -name "GnoixPluginKit.framework" -type d | head -n 1)
+          if [ $RC -ne 0 ] || [ -z "$PK_FW" ]; then
+            echo "=== GnoixPluginKit 编译错误 ==="
+            grep -nE "error:" /tmp/sdk_build.log | head -n 50 || tail -n 50 /tmp/sdk_build.log
+            exit ${RC:-1}
           fi
 
           set -e
-          cp -R /tmp/gnoix_sdk_build/Release-iphoneos/GnoixPluginKit.framework Vendor/
-          ls -la Vendor/GnoixPluginKit.framework
+          echo "Found SDK framework: $PK_FW"
+          cp -R "$PK_FW" Vendor/
+          find /tmp/gnoix_sdk_build -maxdepth 4 -name "*.framework" -type d | grep -v "GnoixPluginKit.framework" | while read fw; do
+            cp -R "$fw" Vendor/ 2>/dev/null || true
+          done
+          ls -la Vendor/
 
       - name: Generate NovelParserPlugin.xcodeproj
         run: xcodegen generate
