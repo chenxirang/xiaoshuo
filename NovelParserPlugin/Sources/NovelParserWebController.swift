@@ -287,7 +287,7 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
             // 先把 WKWebView 的 Cookie 同步到 URLSession 请求头里（兼容登录态/反爬 Cookie）
             let allCookies = await scraper.loadWebViewCookies()
 
-                        let chapterURLs = book.chapters.map(\.url)
+            let chapterURLs = book.chapters.map(\.url)
             var nextCursor = 0
             await withTaskGroup(of: (Int, Result<String, Error>, Bool).self) { group in
                 @MainActor
@@ -296,6 +296,7 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
                     let idx = pendingIndices[nextCursor]
                     nextCursor += 1
                     let urlString = chapterURLs[idx]
+                    group.addTask {
                         do {
                             // 1) 极速 HTTP 拉取 HTML（不加载图片/CSS/JS）
                             let html = try await FastHTTPClient.fetchHTML(
