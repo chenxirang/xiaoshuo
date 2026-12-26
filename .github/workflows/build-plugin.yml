@@ -93,19 +93,19 @@ jobs:
           fi
           set -e
 
-      - name: Package NovelParserPlugin.gnoixplugin
+      - name: Package xiaoshuo.gnoixplugin
         run: |
           mkdir -p dist/pkg
           cp -R /tmp/plugin_build/Release-iphoneos/NovelParserPlugin.framework dist/pkg/
           cp manifest.json dist/pkg/
           cd dist/pkg
-          zip -0 -r ../NovelParserPlugin.gnoixplugin NovelParserPlugin.framework manifest.json
+          zip -0 -r ../xiaoshuo.gnoixplugin NovelParserPlugin.framework manifest.json
           cd ..
-          ls -lh NovelParserPlugin.gnoixplugin
-          unzip -l NovelParserPlugin.gnoixplugin
+          ls -lh xiaoshuo.gnoixplugin
+          unzip -l xiaoshuo.gnoixplugin
 
       - name: Upload .gnoixplugin artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NovelParserPlugin.gnoixplugin
-          path: dist/NovelParserPlugin.gnoixplugin
+          name: xiaoshuo.gnoixplugin
+          path: dist/xiaoshuo.gnoixplugin

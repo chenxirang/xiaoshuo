@@ -44,6 +44,8 @@ public struct NovelParserRootView: View {
             stepTabs
             if vm.step == .result {
                 resultListView
+            } else if vm.step == .about {
+                aboutView
             } else {
                 ZStack {
                     ParserWebView(viewModel: vm)
@@ -173,6 +175,8 @@ public struct NovelParserRootView: View {
                 } label: {
                     Text(s.title)
                         .font(.caption.weight(vm.step == s ? .bold : .regular))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 7)
                         .background(vm.step == s ? Color.accentColor : Color(.secondarySystemBackground))
@@ -318,7 +322,7 @@ public struct NovelParserRootView: View {
                             vm.switchStep(.result)
                         }
                         .buttonStyle(.bordered)
-                    case .result:
+                    case .result, .about:
                         EmptyView()
                     }
                 }
@@ -524,6 +528,37 @@ public struct NovelParserRootView: View {
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
                 .padding(.horizontal)
                 .padding(.bottom, 24)
+            }
+            .padding(.top, 12)
+        }
+        .background(Color(.systemGroupedBackground))
+    }
+
+    // MARK: - 第 5 步：关于
+    private var aboutView: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let blogURL = URL(string: "https://383842.xyz") {
+                        Link(destination: blogURL) {
+                            HStack {
+                                Text("反馈：作者博客")
+                                    .font(.body)
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
+                        }
+                    }
+                }
+                .padding()
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal)
             }
             .padding(.top, 12)
         }

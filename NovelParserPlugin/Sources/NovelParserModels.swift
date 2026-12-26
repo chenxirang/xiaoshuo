@@ -6,6 +6,7 @@ public enum ParseStep: Int, CaseIterable, Identifiable {
     case catalog = 1
     case content = 2
     case result = 3
+    case about = 4
 
     public var id: Int { rawValue }
 
@@ -15,6 +16,7 @@ public enum ParseStep: Int, CaseIterable, Identifiable {
         case .catalog: return "2.目录页"
         case .content: return "3.正文页"
         case .result: return "4.阅读导出"
+        case .about: return "5.关于"
         }
     }
 }
@@ -50,7 +52,7 @@ public enum PickField: String, CaseIterable, Identifiable {
         case .detail: return [.bookTitle, .author, .intro]
         case .catalog: return [.chapterList, .catalogNextPage]
         case .content: return [.contentBody, .prevPage, .nextPage]
-        case .result: return []
+        case .result, .about: return []
         }
     }
 }
