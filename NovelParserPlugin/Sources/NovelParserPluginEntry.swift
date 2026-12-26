@@ -30,7 +30,6 @@ public final class GnoixNovelParserPlugin: NSObject, GnoixPluginEntryPoint {
     }
 }
 
-
 private final class NovelParserModule: GnoixModule {
     static let descriptor = GnoixModuleDescriptor(
         id: "novelparser",

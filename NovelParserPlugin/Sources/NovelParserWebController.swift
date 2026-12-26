@@ -94,8 +94,13 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
     }
 
     public func syncPickModeToWeb() {
-        let listMode = (activeField == .chapterList)
-        let js = "window.__gnoixNP && window.__gnoixNP.setPickMode(\(isPickMode ? "true" : "false"), \(listMode ? "true" : "false"));"
+        let mode: String
+        switch activeField {
+        case .chapterList: mode = "list"
+        case .contentBody: mode = "content"
+        default: mode = "single"
+        }
+        let js = "window.__gnoixNP && window.__gnoixNP.setPickMode(\(isPickMode ? "true" : "false"), '\(mode)');"
         webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
