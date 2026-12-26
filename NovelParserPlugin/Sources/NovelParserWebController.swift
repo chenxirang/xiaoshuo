@@ -11,7 +11,7 @@ public struct PickedElementInfo: Equatable {
     public let matchCount: Int
 }
 
-// MARK: - WebView 控制器（供主界面与后台批量抓取共用）
+// MARK: - WebView 控制器（主界面 + 极速 HTTP 并发抓取 + WebView 兜底）
 @MainActor
 public final class NovelParserViewModel: NSObject, ObservableObject {
     @Published public var urlInput: String = "https://"
@@ -33,11 +33,14 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
     // 批量抓取状态
     @Published public var isBatchFetching: Bool = false
     @Published public var batchProgress: Double = 0
-    @Published public var batchDelaySeconds: Double = 0.8
+    @Published public var batchDelaySeconds: Double = 0.15
+    @Published public var maxConcurrency: Int = 4
     private var stopBatchFlag: Bool = false
 
     public weak var webView: WKWebView?
-    private var batchFetcher: HiddenChapterFetcher?
+    private var cachedUserAgent: String = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    private var fastScraper: FastChapterScraper?
+    private var fallbackFetcher: HiddenChapterFetcher?
 
     public func loadURL() {
         var trimmed = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -109,6 +112,16 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
         webView?.evaluateJavaScript("window.__gnoixNP && window.__gnoixNP.highlight(\(escaped));", completionHandler: nil)
     }
 
+    fileprivate func refreshUserAgent() {
+        webView?.evaluateJavaScript("navigator.userAgent") { [weak self] val, _ in
+            if let ua = val as? String, !ua.isEmpty {
+                Task { @MainActor in
+                    self?.cachedUserAgent = ua
+                }
+            }
+        }
+    }
+
     fileprivate func handlePageNavigated(url: URL?) {
         guard let url else { return }
         currentURLString = url.absoluteString
@@ -137,7 +150,6 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
         if !info.text.isEmpty {
             previewText = info.text
         }
-        // 自动关闭定位模式，方便用户核对或进入下一步
         isPickMode = false
         syncPickModeToWeb()
     }
@@ -242,7 +254,7 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 自动批量抓取全部章节正文
+    // MARK: - 极速批量抓取（类似 Python requests + BeautifulSoup：URLSession 并发 + DOMParser）
     public func startBatchFetch() {
         guard !book.chapters.isEmpty else {
             statusMessage = "请先在「目录页」抓取章节列表"
@@ -257,40 +269,144 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
 
         stopBatchFlag = false
         isBatchFetching = true
-        let fetcher = HiddenChapterFetcher()
-        batchFetcher = fetcher
+
+        let scraper = FastChapterScraper(userAgent: cachedUserAgent, referer: currentURLString)
+        self.fastScraper = scraper
+        let removeSel = rule.removeSelectors
+        let nextSel = rule.nextPageSelector
+        let concurrency = max(1, min(6, maxConcurrency))
+        let delayNs = UInt64(max(0.05, batchDelaySeconds) * 1_000_000_000)
 
         Task { @MainActor in
             let total = book.chapters.count
-            for idx in 0..<total {
-                if stopBatchFlag { break }
-                if book.chapters[idx].isFetched {
-                    batchProgress = Double(idx + 1) / Double(total)
-                    continue
+            let pendingIndices = (0..<total).filter { !book.chapters[$0].isFetched }
+            var completed = total - pendingIndices.count
+            var fallbackCount = 0
+            batchProgress = total > 0 ? Double(completed) / Double(total) : 0
+
+            // 先把 WKWebView 的 Cookie 同步到 URLSession 请求头里（兼容登录态/反爬 Cookie）
+            let allCookies = await scraper.loadWebViewCookies()
+
+            var nextCursor = 0
+            await withTaskGroup(of: (Int, Result<String, Error>, Bool).self) { group in
+                func enqueueNext() {
+                    guard !stopBatchFlag, nextCursor < pendingIndices.count else { return }
+                    let idx = pendingIndices[nextCursor]
+                    nextCursor += 1
+                    let urlString = book.chapters[idx].url
+                    group.addTask {
+                        do {
+                            // 1) 极速 HTTP 拉取 HTML（不加载图片/CSS/JS）
+                            let html = try await FastHTTPClient.fetchHTML(
+                                urlString: urlString,
+                                userAgent: scraper.userAgent,
+                                referer: scraper.referer,
+                                cookies: allCookies
+                            )
+                            // 2) 用单实例空白 WKWebView 的 DOMParser 提取全部匹配段落（约 2ms）
+                            let parsed = try await scraper.parseHTML(
+                                html: html,
+                                baseURL: urlString,
+                                contentSelector: contentSel,
+                                removeSelectors: removeSel,
+                                nextPageSelector: nextSel
+                            )
+                            var finalText = parsed.content
+
+                            // 可选：跟进同一章节分页（如 _2.html）
+                            if !finalText.isEmpty, !parsed.nextURL.isEmpty,
+                               parsed.nextURL.contains("_"), parsed.nextURL != urlString {
+                                var curNext = parsed.nextURL
+                                var visited = Set<String>([urlString])
+                                var pageLimit = 6
+                                while !curNext.isEmpty, pageLimit > 0, !visited.contains(curNext) {
+                                    visited.insert(curNext)
+                                    pageLimit -= 1
+                                    if let nextHTML = try? await FastHTTPClient.fetchHTML(
+                                        urlString: curNext,
+                                        userAgent: scraper.userAgent,
+                                        referer: urlString,
+                                        cookies: allCookies
+                                    ),
+                                       let nextParsed = try? await scraper.parseHTML(
+                                        html: nextHTML,
+                                        baseURL: curNext,
+                                        contentSelector: contentSel,
+                                        removeSelectors: removeSel,
+                                        nextPageSelector: nextSel
+                                    ) {
+                                        if !nextParsed.content.isEmpty {
+                                            finalText += "\n\n" + nextParsed.content
+                                        }
+                                        curNext = (nextParsed.nextURL.contains("_") && nextParsed.nextURL != curNext) ? nextParsed.nextURL : ""
+                                    } else {
+                                        break
+                                    }
+                                }
+                            }
+
+                            if delayNs > 0 { try? await Task.sleep(nanoseconds: delayNs) }
+                            return (idx, .success(finalText), false)
+                        } catch {
+                            return (idx, .failure(error), false)
+                        }
+                    }
                 }
-                let chURL = book.chapters[idx].url
-                statusMessage = "正在抓取 [\(idx + 1)/\(total)]：\(book.chapters[idx].title)"
-                do {
-                    let text = try await fetcher.fetchChapter(
-                        urlString: chURL,
-                        contentSelector: contentSel,
-                        removeSelectors: rule.removeSelectors,
-                        nextPageSelector: rule.nextPageSelector
-                    )
-                    book.chapters[idx].content = text
-                    book.chapters[idx].error = nil
-                } catch {
-                    book.chapters[idx].error = error.localizedDescription
+
+                // 启动并发窗口
+                for _ in 0..<min(concurrency, pendingIndices.count) {
+                    enqueueNext()
                 }
-                batchProgress = Double(idx + 1) / Double(total)
-                let delayNs = UInt64(max(0.2, batchDelaySeconds) * 1_000_000_000)
-                try? await Task.sleep(nanoseconds: delayNs)
+
+                for await (idx, result, _) in group {
+                    var needsFallback = false
+                    switch result {
+                    case .success(let text):
+                        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            needsFallback = true
+                        } else {
+                            book.chapters[idx].content = text
+                            book.chapters[idx].error = nil
+                        }
+                    case .failure(let error):
+                        book.chapters[idx].error = error.localizedDescription
+                        needsFallback = true
+                    }
+
+                    // 3) 单章为空或被拦截时，自动回退完整 WebView 抓取这一章
+                    if needsFallback && !stopBatchFlag {
+                        fallbackCount += 1
+                        if self.fallbackFetcher == nil {
+                            self.fallbackFetcher = HiddenChapterFetcher()
+                        }
+                        if let fbText = try? await self.fallbackFetcher?.fetchChapter(
+                            urlString: book.chapters[idx].url,
+                            contentSelector: contentSel,
+                            removeSelectors: removeSel,
+                            nextPageSelector: nextSel
+                        ), !fbText.isEmpty {
+                            book.chapters[idx].content = fbText
+                            book.chapters[idx].error = nil
+                        }
+                    }
+
+                    completed += 1
+                    batchProgress = total > 0 ? Double(completed) / Double(total) : 1
+                    let modeTag = fallbackCount > 0 ? "极速+\(fallbackCount)兜底" : "极速HTTP×\(concurrency)"
+                    statusMessage = "[\(modeTag)] \(completed)/\(total)：\(book.chapters[idx].title)"
+
+                    if !stopBatchFlag {
+                        enqueueNext()
+                    }
+                }
             }
+
             isBatchFetching = false
-            batchFetcher = nil
+            fastScraper = nil
+            fallbackFetcher = nil
             statusMessage = stopBatchFlag
                 ? "已暂停：已完成 \(book.fetchedCount)/\(total) 章"
-                : "批量抓取完成：成功 \(book.fetchedCount)/\(total) 章"
+                : "抓取完成：成功 \(book.fetchedCount)/\(total) 章"
         }
     }
 
@@ -334,7 +450,200 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
     }
 }
 
-// MARK: - 后台隐藏 WebView 抓取单章正文（兼容 JS 渲染站点）
+// MARK: - 纯 HTTP 抓取器（相当于 Python requests，支持 UTF-8 / GB18030 自动识别）
+private enum FastHTTPClient {
+    static let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 25
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
+
+    static func fetchHTML(
+        urlString: String,
+        userAgent: String,
+        referer: String,
+        cookies: [HTTPCookie]
+    ) async throws -> String {
+        guard let url = URL(string: urlString) else {
+            throw URLError(.badURL)
+        }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        req.setValue("zh-CN,zh;q=0.9,en;q=0.7", forHTTPHeaderField: "Accept-Language")
+        if !referer.isEmpty {
+            req.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        // 附带与域名匹配的 WKWebView Cookie
+        if let host = url.host?.lowercased(), !cookies.isEmpty {
+            let matched = cookies.filter { cookie in
+                let dom = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                return host == dom || host.hasSuffix("." + dom)
+            }
+            if !matched.isEmpty {
+                let cookieHeader = HTTPCookie.requestHeaderFields(with: matched)["Cookie"]
+                if let cookieHeader {
+                    req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+                }
+            }
+        }
+
+        let (data, response) = try await session.data(for: req)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw URLError(.badServerResponse)
+        }
+        return decodeHTML(data: data, response: response)
+    }
+
+    private static func decodeHTML(data: Data, response: URLResponse) -> String {
+        // 1. 先检查 HTTP 响应头中的 charset
+        if let encName = response.textEncodingName?.lowercased() {
+            if encName.contains("gb") {
+                if let s = decodeGB18030(data) { return s }
+            } else if encName.contains("utf-8") || encName.contains("utf8") {
+                if let s = String(data: data, encoding: .utf8) { return s }
+            }
+        }
+        // 2. 检查 HTML 前 1024 字节里的 <meta charset=...>
+        let headData = data.prefix(1024)
+        if let headASCII = String(data: headData, encoding: .ascii)?.lowercased() {
+            if headASCII.contains("charset=gb") || headASCII.contains("charset=\"gb") || headASCII.contains("charset='gb") {
+                if let s = decodeGB18030(data) { return s }
+            }
+        }
+        // 3. 优先 UTF-8，失败回退 GB18030（兼容绝大多数中文老小说站）
+        if let s = String(data: data, encoding: .utf8) { return s }
+        if let s = decodeGB18030(data) { return s }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func decodeGB18030(_ data: Data) -> String? {
+        let cfEnc = CFStringEncodings.GB_18030_2000
+        let nsEnc = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(cfEnc.rawValue))
+        return String(data: data, encoding: String.Encoding(rawValue: nsEnc))
+    }
+}
+
+// MARK: - 轻量 DOM 解析器（单实例空白 WKWebView + DOMParser，相当于 BeautifulSoup）
+@MainActor
+private final class FastChapterScraper {
+    struct ParseOutput {
+        let content: String
+        let nextURL: String
+    }
+
+    nonisolated let userAgent: String
+    nonisolated let referer: String
+    private let parserWebView: WKWebView
+
+    private static let domParserJS = #"""
+    window.__gnoixFastParse = function(html, baseURL, contentSel, removeSel, nextSel) {
+      try {
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        const defaultNoise = 'script, style, ins, .review-count, .comment-count, .j_chapterCount, [class*="review-num"], [class*="comment"]';
+        const mergedRemove = removeSel ? (removeSel + ', ' + defaultNoise) : defaultNoise;
+
+        function normalizeText(raw) {
+          if (!raw) return '';
+          return raw
+            .replace(/\r\n/g, '\n')
+            .replace(/\u00a0/g, ' ')
+            .replace(/[ \t]+\n/g, '\n')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim();
+        }
+
+        function extractRichText(el) {
+          if (!el) return '';
+          const clone = el.cloneNode(true);
+          try { clone.querySelectorAll(mergedRemove).forEach(n => n.remove()); } catch (_) {}
+          clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+          clone.querySelectorAll('p, div, h1, h2, h3, li').forEach(b => {
+            b.appendChild(doc.createTextNode('\n\n'));
+          });
+          return normalizeText(clone.textContent || '');
+        }
+
+        let content = '';
+        if (contentSel) {
+          const nodes = Array.from(doc.querySelectorAll(contentSel));
+          if (nodes.length > 0) {
+            const parts = nodes.map(extractRichText).filter(t => t.length > 0);
+            content = normalizeText(parts.join('\n\n'));
+          }
+        }
+
+        let nextURL = '';
+        if (nextSel) {
+          const a = doc.querySelector(nextSel);
+          const href = a && a.getAttribute('href');
+          if (href) {
+            try { nextURL = new URL(href, baseURL).href; } catch (_) {}
+          }
+        }
+        return JSON.stringify({ content, nextURL });
+      } catch (e) {
+        return JSON.stringify({ content: '', nextURL: '' });
+      }
+    };
+    """#
+
+    init(userAgent: String, referer: String) {
+        self.userAgent = userAgent
+        self.referer = referer
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        self.parserWebView = wv
+        wv.loadHTMLString("<html><head></head><body></body></html>", baseURL: nil)
+    }
+
+    func loadWebViewCookies() async -> [HTTPCookie] {
+        await withCheckedContinuation { cont in
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+                cont.resume(returning: cookies)
+            }
+        }
+    }
+
+    func parseHTML(
+        html: String,
+        baseURL: String,
+        contentSelector: String,
+        removeSelectors: String,
+        nextPageSelector: String
+    ) async throws -> ParseOutput {
+        // 确保 DOMParser 工具函数已注入
+        _ = try? await parserWebView.evaluateJavaScript(Self.domParserJS)
+
+        let raw = try await parserWebView.callAsyncJavaScript(
+            "return window.__gnoixFastParse(html, baseURL, contentSel, removeSel, nextSel);",
+            arguments: [
+                "html": html,
+                "baseURL": baseURL,
+                "contentSel": contentSelector,
+                "removeSel": removeSelectors,
+                "nextSel": nextPageSelector
+            ],
+            in: nil,
+            contentWorld: .page
+        ) as? String ?? "{}"
+
+        guard let data = raw.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
+            return ParseOutput(content: "", nextURL: "")
+        }
+        return ParseOutput(
+            content: dict["content"] ?? "",
+            nextURL: dict["nextURL"] ?? ""
+        )
+    }
+}
+
+// MARK: - 兜底抓取器：仅对 HTTP 失败/纯 JS 渲染的单章启用完整 WebView
 @MainActor
 private final class HiddenChapterFetcher: NSObject, WKNavigationDelegate {
     private let webView: WKWebView
@@ -358,36 +667,17 @@ private final class HiddenChapterFetcher: NSObject, WKNavigationDelegate {
         removeSelectors: String,
         nextPageSelector: String
     ) async throws -> String {
-        var collected: [String] = []
-        var visited = Set<String>()
-        var current = urlString
-        var pageLimit = 8
+        guard let url = URL(string: urlString) else { return "" }
+        try await load(url: url)
+        try? await Task.sleep(nanoseconds: 250_000_000)
 
-        while !current.isEmpty, pageLimit > 0, !visited.contains(current) {
-            visited.insert(current)
-            pageLimit -= 1
-            guard let url = URL(string: current) else { break }
-            try await load(url: url)
-            try? await Task.sleep(nanoseconds: 350_000_000)
-
-            let js = "window.__gnoixNP ? window.__gnoixNP.extractContent(\(NovelParserViewModel.jsString(contentSelector)), \(NovelParserViewModel.jsString(removeSelectors)), \(NovelParserViewModel.jsString(nextPageSelector))) : '{}';"
-            let raw = try await webView.evaluateJavaScript(js) as? String ?? "{}"
-            guard let data = raw.data(using: .utf8),
-                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
-                break
-            }
-            let text = dict["content"] ?? ""
-            if !text.isEmpty { collected.append(text) }
-
-            let nextURL = dict["nextURL"] ?? ""
-            // 防止「下一页」直接跳到下一章（仅当同一章节分页 URL 相似时跟进）
-            if !nextURL.isEmpty && nextURL.contains("_") && nextURL != current {
-                current = nextURL
-            } else {
-                break
-            }
+        let js = "window.__gnoixNP ? window.__gnoixNP.extractContent(\(NovelParserViewModel.jsString(contentSelector)), \(NovelParserViewModel.jsString(removeSelectors)), \(NovelParserViewModel.jsString(nextPageSelector))) : '{}';"
+        let raw = try await webView.evaluateJavaScript(js) as? String ?? "{}"
+        guard let data = raw.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
+            return ""
         }
-        return collected.joined(separator: "\n\n")
+        return dict["content"] ?? ""
     }
 
     private func load(url: URL) async throws {
@@ -477,6 +767,7 @@ public struct ParserWebView: UIViewRepresentable {
                 viewModel.isLoading = false
                 viewModel.canGoBack = webView.canGoBack
                 viewModel.pageTitle = webView.title ?? ""
+                viewModel.refreshUserAgent()
                 viewModel.handlePageNavigated(url: webView.url)
                 viewModel.syncPickModeToWeb()
             }
