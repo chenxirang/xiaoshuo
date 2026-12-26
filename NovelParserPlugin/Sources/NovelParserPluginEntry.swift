@@ -4,14 +4,12 @@ import GnoixPluginKit
 
 /// Gnoix 动态插件入口类（与 manifest.json 中的 entryClass 保持一致）
 @objc(GnoixNovelParserPlugin)
-public final class GnoixNovelParserPlugin: NSObject, GnoixModuleRegistrar {
-    public static let registrationOrder: Int = 500
-
+public final class GnoixNovelParserPlugin: NSObject, GnoixPluginEntryPoint {
     public override init() {
         super.init()
     }
 
-    public static func register(routing: GnoixHostRouting) {
+    public static func register() {
         let moduleID = "novelparser"
         guard !ModuleRegistry.shared.contains(id: moduleID) else { return }
 
@@ -19,7 +17,7 @@ public final class GnoixNovelParserPlugin: NSObject, GnoixModuleRegistrar {
             id: moduleID,
             title: "小说解析",
             iconSystemName: "doc.text.magnifyingglass",
-            order: registrationOrder,
+            order: 500,
             version: "1.0.0"
         )
         let registered = RegisteredModule(
