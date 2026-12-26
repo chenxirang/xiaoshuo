@@ -12,11 +12,33 @@ public struct NovelParserRootView: View {
     @State private var showReaderModeConfig = false
     @State private var showFullReader = false
     @State private var markerActionField: PickField?
-    @State private var showBookshelf = false
+    @State private var showParserWorkspace = false
 
     public init() {}
 
     public var body: some View {
+        Group {
+            if showParserWorkspace {
+                parserWorkspaceView
+            } else {
+                bookshelfHomeView
+            }
+        }
+        .sheet(item: $exportItem) { item in
+            ShareSheet(items: [item.url])
+        }
+        .sheet(isPresented: $showReaderModeConfig) {
+            readerModeConfigSheet
+        }
+        .fullScreenCover(isPresented: $showFullReader) {
+            CleanReaderView(vm: vm) {
+                showFullReader = false
+            }
+        }
+    }
+
+    // MARK: - 网页解析工作台（四步流程）
+    private var parserWorkspaceView: some View {
         VStack(spacing: 0) {
             urlBar
             stepTabs
@@ -88,18 +110,6 @@ public struct NovelParserRootView: View {
                 }
             }
         }
-        .sheet(item: $exportItem) { item in
-            ShareSheet(items: [item.url])
-        }
-        .sheet(isPresented: $showBookshelf) { bookshelfSheet }
-        .sheet(isPresented: $showReaderModeConfig) {
-            readerModeConfigSheet
-        }
-        .fullScreenCover(isPresented: $showFullReader) {
-            CleanReaderView(vm: vm) {
-                showFullReader = false
-            }
-        }
     }
 
     private func floatingPickButton(_ title: String, accent: Bool = false, action: @escaping () -> Void) -> some View {
@@ -117,12 +127,12 @@ public struct NovelParserRootView: View {
     private var urlBar: some View {
         HStack(spacing: 8) {
             Button {
-                showBookshelf = true
+                showParserWorkspace = false
             } label: {
                 Image(systemName: "books.vertical")
                     .font(.system(size: 16, weight: .semibold))
             }
-            .accessibilityLabel("书架")
+            .accessibilityLabel("返回书架")
 
             TextField("输入小说网站网址", text: $vm.urlInput)
                 .textInputAutocapitalization(.never)
@@ -519,49 +529,89 @@ public struct NovelParserRootView: View {
         }
         .background(Color(.systemGroupedBackground))
     }
-}
 
-    // MARK: - 书架 Sheet（持久化保存，下次打开秒续读）
-    private var bookshelfSheet: some View {
+    // MARK: - 默认首页：书架（持久化保存，打开即直达）
+    private var bookshelfHomeView: some View {
         NavigationStack {
             Group {
                 if vm.bookshelf.isEmpty {
-                    VStack(spacing: 12) {
+                    VStack(spacing: 16) {
                         Image(systemName: "books.vertical")
-                            .font(.largeTitle)
+                            .font(.system(size: 48))
                             .foregroundColor(.secondary)
                         Text("书架还是空的")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                        Text("抓取目录后，在「4.阅读导出」点「加入书架」即可保存进度和已缓存章节")
+                            .font(.headline)
+                            .foregroundColor(.primary)
+                        Text("点击下方按钮进入网页解析，抓取目录后点「加入书架」即可在此秒开续读")
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
-                            .padding(.horizontal, 32)
+                            .padding(.horizontal, 36)
+                        Button {
+                            showParserWorkspace = true
+                        } label: {
+                            Label("打开网页解析小说", systemImage: "globe")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.systemGroupedBackground))
                 } else {
                     List {
                         ForEach(vm.bookshelf) { item in
-                            Button {
-                                vm.openFromBookshelf(item)
-                                showBookshelf = false
-                                vm.openChapterForReading(at: item.lastChapterIndex)
-                                showFullReader = true
-                            } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(item.book.title.isEmpty ? "（未命名书籍）" : item.book.title)
-                                        .font(.headline)
-                                        .foregroundColor(.primary)
-                                    HStack {
-                                        Text(item.book.author.isEmpty ? item.domain : item.book.author)
-                                        Spacer()
-                                        Text("读到第 \(item.lastChapterIndex + 1)/\(item.book.chapters.count) 章 · 已缓存 \(item.cachedCount)")
+                            HStack(spacing: 12) {
+                                Button {
+                                    vm.openFromBookshelf(item)
+                                    vm.openChapterForReading(at: item.lastChapterIndex)
+                                    showFullReader = true
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        Text(item.book.title.isEmpty ? "（未命名书籍）" : item.book.title)
+                                            .font(.headline)
+                                            .foregroundColor(.primary)
+                                            .lineLimit(1)
+                                        HStack {
+                                            Text(item.book.author.isEmpty ? item.domain : item.book.author)
+                                            Spacer()
+                                            Text("第 \(item.lastChapterIndex + 1)/\(item.book.chapters.count) 章 · 已缓存 \(item.cachedCount)")
+                                        }
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
                                     }
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+                                    .padding(.vertical, 4)
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.vertical, 4)
+                                .buttonStyle(.plain)
+
+                                Menu {
+                                    Button {
+                                        vm.openFromBookshelf(item)
+                                        vm.openChapterForReading(at: item.lastChapterIndex)
+                                        showFullReader = true
+                                    } label: {
+                                        Label("继续阅读", systemImage: "book")
+                                    }
+                                    Button {
+                                        vm.openFromBookshelf(item)
+                                        vm.switchStep(.result)
+                                        showParserWorkspace = true
+                                    } label: {
+                                        Label("目录与导出", systemImage: "list.bullet")
+                                    }
+                                    Button(role: .destructive) {
+                                        vm.removeFromBookshelf(item)
+                                    } label: {
+                                        Label("移出书架", systemImage: "trash")
+                                    }
+                                } label: {
+                                    Image(systemName: "ellipsis.circle")
+                                        .font(.title3)
+                                        .foregroundColor(.secondary)
+                                        .padding(.leading, 4)
+                                }
                             }
                         }
                         .onDelete { offsets in
@@ -570,17 +620,23 @@ public struct NovelParserRootView: View {
                             }
                         }
                     }
+                    .listStyle(.insetGrouped)
                 }
             }
             .navigationTitle("书架")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { showBookshelf = false }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showParserWorkspace = true
+                    } label: {
+                        Label("网页解析", systemImage: "plus")
+                    }
                 }
             }
         }
     }
+}
 
 private struct ChapterRowButton: View {
     let index: Int

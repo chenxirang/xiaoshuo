@@ -226,6 +226,50 @@ public enum ReaderTheme: String, Codable, CaseIterable, Identifiable {
 
 
 // MARK: - 翻页模式
+
+// MARK: - 九宫格点击区域动作（对标 Legado 点击区域设置）
+public enum ClickZoneAction: String, Codable, CaseIterable, Identifiable {
+    case none = "无"
+    case menu = "菜单"
+    case prevPage = "上一页"
+    case nextPage = "下一页"
+    case prevChapter = "上一章"
+    case nextChapter = "下一章"
+    case catalog = "目录"
+    case tts = "朗读"
+    case bookmark = "书签"
+    case search = "搜索"
+
+    public var id: String { rawValue }
+}
+
+// 9 宫格索引: 0左上 1中上 2右上 / 3左中 4正中 5右中 / 6左下 7中下 8右下
+public struct ClickZoneConfig: Codable, Equatable {
+    public var actions: [ClickZoneAction] = [
+        .prevPage, .prevPage, .nextPage,
+        .prevPage, .menu,     .nextPage,
+        .prevPage, .nextPage, .nextPage
+    ]
+
+    public init() {}
+
+    public func action(at index: Int) -> ClickZoneAction {
+        guard actions.indices.contains(index) else { return .menu }
+        return actions[index]
+    }
+
+    public mutating func setAction(_ action: ClickZoneAction, at index: Int) {
+        guard actions.indices.contains(index) else { return }
+        actions[index] = action
+    }
+
+    public static let zoneNames: [String] = [
+        "左上", "中上", "右上",
+        "左中", "正中", "右中",
+        "左下", "中下", "右下"
+    ]
+}
+
 public enum ReaderPageMode: String, Codable, CaseIterable, Identifiable {
     case scroll = "滚动"
     case tapPage = "点击翻页"
@@ -265,8 +309,28 @@ public struct ReaderSettings: Codable, Equatable {
     public var speechRate: Float = 0.50
     public var pageMode: ReaderPageMode = .scroll
     public var autoScrollSpeed: Double = 36
+    public var boldText: Bool = false
+    public var clickZones: ClickZoneConfig = ClickZoneConfig()
 
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 18
+        lineSpacing = try c.decodeIfPresent(Double.self, forKey: .lineSpacing) ?? 8
+        paragraphSpacing = try c.decodeIfPresent(Double.self, forKey: .paragraphSpacing) ?? 12
+        horizontalPadding = try c.decodeIfPresent(Double.self, forKey: .horizontalPadding) ?? 22
+        firstLineIndent = try c.decodeIfPresent(Bool.self, forKey: .firstLineIndent) ?? true
+        theme = try c.decodeIfPresent(ReaderTheme.self, forKey: .theme) ?? .paper
+        scriptMode = try c.decodeIfPresent(ChineseScriptMode.self, forKey: .scriptMode) ?? .original
+        keepScreenAwake = try c.decodeIfPresent(Bool.self, forKey: .keepScreenAwake) ?? false
+        enableImageOCR = try c.decodeIfPresent(Bool.self, forKey: .enableImageOCR) ?? true
+        speechRate = try c.decodeIfPresent(Float.self, forKey: .speechRate) ?? 0.50
+        pageMode = try c.decodeIfPresent(ReaderPageMode.self, forKey: .pageMode) ?? .scroll
+        autoScrollSpeed = try c.decodeIfPresent(Double.self, forKey: .autoScrollSpeed) ?? 36
+        boldText = try c.decodeIfPresent(Bool.self, forKey: .boldText) ?? false
+        clickZones = try c.decodeIfPresent(ClickZoneConfig.self, forKey: .clickZones) ?? ClickZoneConfig()
+    }
 
     public func formatText(_ raw: String, rules: [ReplaceRule]) -> String {
         var text = raw
