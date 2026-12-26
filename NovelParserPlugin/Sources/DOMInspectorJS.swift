@@ -271,8 +271,8 @@ public enum DOMInspectorJS {
             intro: readOne(introSel)
           });
         },
-        extractCatalog(listSel) {
-          if (!listSel) return '[]';
+        extractCatalog(listSel, nextPageSel) {
+          if (!listSel) return JSON.stringify({ items: [], nextURL: '' });
           const out = [];
           const seen = new Set();
           try {
@@ -290,7 +290,18 @@ public enum DOMInspectorJS {
               out.push({ title, url: abs });
             });
           } catch (_) {}
-          return JSON.stringify(out);
+          let nextURL = '';
+          if (nextPageSel) {
+            try {
+              const nextEl = document.querySelector(nextPageSel);
+              const a = nextEl && (nextEl.tagName === 'A' ? nextEl : nextEl.closest('a') || nextEl.querySelector('a'));
+              const rawNext = a && a.getAttribute('href');
+              if (rawNext && !rawNext.startsWith('javascript:')) {
+                nextURL = new URL(rawNext, location.href).href;
+              }
+            } catch (_) {}
+          }
+          return JSON.stringify({ items: out, nextURL });
         },
         extractContent(contentSel, removeSel, nextPageSel) {
           let content = '';

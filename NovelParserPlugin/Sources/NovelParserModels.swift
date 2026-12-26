@@ -34,6 +34,7 @@ public enum PickField: String, CaseIterable, Identifiable {
     case author = "作者"
     case intro = "简介"
     case chapterList = "章节链接"
+    case catalogNextPage = "目录下一页(可选)"
     case contentBody = "正文内容"
     case nextPage = "下一页(可选)"
 
@@ -42,7 +43,7 @@ public enum PickField: String, CaseIterable, Identifiable {
     public static func fields(for step: ParseStep) -> [PickField] {
         switch step {
         case .detail: return [.bookTitle, .author, .intro]
-        case .catalog: return [.chapterList]
+        case .catalog: return [.chapterList, .catalogNextPage]
         case .content: return [.contentBody, .nextPage]
         case .result: return []
         }
@@ -57,6 +58,7 @@ public struct NovelSiteRule: Codable, Identifiable, Equatable {
     public var authorSelector: String = ""
     public var introSelector: String = ""
     public var chapterLinkSelector: String = ""
+    public var catalogNextPageSelector: String = ""
     public var contentSelector: String = ""
     public var nextPageSelector: String = ""
     public var removeSelectors: String = "script, style, ins, .ads, .ad, [id*='ad']"
@@ -66,12 +68,27 @@ public struct NovelSiteRule: Codable, Identifiable, Equatable {
         self.domain = domain
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        domain = try c.decode(String.self, forKey: .domain)
+        titleSelector = try c.decodeIfPresent(String.self, forKey: .titleSelector) ?? ""
+        authorSelector = try c.decodeIfPresent(String.self, forKey: .authorSelector) ?? ""
+        introSelector = try c.decodeIfPresent(String.self, forKey: .introSelector) ?? ""
+        chapterLinkSelector = try c.decodeIfPresent(String.self, forKey: .chapterLinkSelector) ?? ""
+        catalogNextPageSelector = try c.decodeIfPresent(String.self, forKey: .catalogNextPageSelector) ?? ""
+        contentSelector = try c.decodeIfPresent(String.self, forKey: .contentSelector) ?? ""
+        nextPageSelector = try c.decodeIfPresent(String.self, forKey: .nextPageSelector) ?? ""
+        removeSelectors = try c.decodeIfPresent(String.self, forKey: .removeSelectors) ?? "script, style, ins, .ads, .ad, [id*='ad']"
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
+
     public mutating func setSelector(_ selector: String, for field: PickField) {
         switch field {
         case .bookTitle: titleSelector = selector
         case .author: authorSelector = selector
         case .intro: introSelector = selector
         case .chapterList: chapterLinkSelector = selector
+        case .catalogNextPage: catalogNextPageSelector = selector
         case .contentBody: contentSelector = selector
         case .nextPage: nextPageSelector = selector
         }
@@ -84,6 +101,7 @@ public struct NovelSiteRule: Codable, Identifiable, Equatable {
         case .author: return authorSelector
         case .intro: return introSelector
         case .chapterList: return chapterLinkSelector
+        case .catalogNextPage: return catalogNextPageSelector
         case .contentBody: return contentSelector
         case .nextPage: return nextPageSelector
         }

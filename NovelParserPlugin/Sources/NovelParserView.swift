@@ -1,11 +1,19 @@
 import SwiftUI
 import UIKit
 
+private struct ExportFileItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct ReaderTarget: Identifiable {
+    let id: Int
+}
+
 public struct NovelParserRootView: View {
     @StateObject private var vm = NovelParserViewModel()
-    @State private var shareURL: URL?
-    @State private var showShareSheet = false
-    @State private var selectedChapter: NovelChapter?
+    @State private var exportItem: ExportFileItem?
+    @State private var readerTarget: ReaderTarget?
 
     public init() {}
 
@@ -31,26 +39,92 @@ public struct NovelParserRootView: View {
                 controlPanel
             }
         }
-        .sheet(isPresented: $showShareSheet) {
-            if let shareURL {
-                ShareSheet(items: [shareURL])
-            }
+        .sheet(item: $exportItem) { item in
+            ShareSheet(items: [item.url])
         }
-        .sheet(item: $selectedChapter) { chapter in
-            NavigationStack {
-                ScrollView {
-                    Text(chapter.content ?? "（尚未抓取该章节正文）")
-                        .font(.body)
-                        .lineSpacing(6)
-                        .padding()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .navigationTitle(chapter.title)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("关闭") { selectedChapter = nil }
+        .sheet(item: $readerTarget) { target in
+            readerSheet(chapterIndex: target.id)
+        }
+    }
+
+    // MARK: - 章节阅读器（支持边读边预加载 + 上下章切换）
+    private func readerSheet(chapterIndex: Int) -> some View {
+        let safeIndex = max(0, min(max(0, vm.book.chapters.count - 1), chapterIndex))
+        let hasChapter = vm.book.chapters.indices.contains(safeIndex)
+        let chapter = hasChapter ? vm.book.chapters[safeIndex] : nil
+
+        return NavigationStack {
+            Group {
+                if let chapter {
+                    if vm.isFetchingSingleChapter && !chapter.isFetched {
+                        VStack(spacing: 12) {
+                            ProgressView()
+                            Text("正在抓取「\(chapter.title)」…")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if chapter.isFetched {
+                        ScrollView {
+                            Text(chapter.content ?? "")
+                                .font(.body)
+                                .lineSpacing(7)
+                                .padding()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else {
+                        VStack(spacing: 12) {
+                            Text(chapter.error ?? "尚未抓取该章节正文")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                            Button("重试抓取本章") {
+                                vm.openChapterForReading(at: safeIndex)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
+                } else {
+                    Text("没有可阅读的章节")
+                        .foregroundColor(.secondary)
+                }
+            }
+            .navigationTitle(chapter?.title ?? "阅读")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { readerTarget = nil }
+                }
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button {
+                        let prev = safeIndex - 1
+                        if vm.book.chapters.indices.contains(prev) {
+                            readerTarget = ReaderTarget(id: prev)
+                            vm.openChapterForReading(at: prev)
+                        }
+                    } label: {
+                        Label("上一章", systemImage: "chevron.left")
+                    }
+                    .disabled(safeIndex <= 0)
+
+                    Spacer()
+
+                    Text("第 \(safeIndex + 1)/\(vm.book.chapters.count) 章（预加载 \(vm.preloadAheadCount) 章）")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+
+                    Spacer()
+
+                    Button {
+                        let next = safeIndex + 1
+                        if vm.book.chapters.indices.contains(next) {
+                            readerTarget = ReaderTarget(id: next)
+                            vm.openChapterForReading(at: next)
+                        }
+                    } label: {
+                        Label("下一章", systemImage: "chevron.right")
+                    }
+                    .disabled(safeIndex >= vm.book.chapters.count - 1)
                 }
             }
         }
@@ -171,39 +245,73 @@ public struct NovelParserRootView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6))
             }
 
-            // 步骤主操作按钮
-            HStack(spacing: 8) {
-                switch vm.step {
-                case .detail:
-                    Button("抓取简介") { vm.scrapeDetail() }
-                        .buttonStyle(.borderedProminent)
-                    Button("下一步：目录页") { vm.switchStep(.catalog) }
-                        .buttonStyle(.bordered)
-                case .catalog:
-                    Button("抓取全部标题") { vm.scrapeCatalog() }
-                        .buttonStyle(.borderedProminent)
-                    Button("下一步：正文页") { vm.switchStep(.content) }
-                        .buttonStyle(.bordered)
-                case .content:
-                    Button("预览当前页") { vm.scrapeCurrentContent() }
-                        .buttonStyle(.bordered)
-                    if vm.isBatchFetching {
-                        Button("暂停抓取") { vm.stopBatchFetch() }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.orange)
-                    } else {
-                        Button("批量抓取正文(\(vm.book.chapters.count))") {
-                            vm.startBatchFetch()
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    Button("查看结果") { vm.switchStep(.result) }
-                        .buttonStyle(.bordered)
-                case .result:
-                    EmptyView()
+            // 自定义抓取范围（仅正文页显示）
+            if vm.step == .content && !vm.book.chapters.isEmpty {
+                HStack(spacing: 6) {
+                    Text("范围：第")
+                        .font(.caption)
+                    TextField("1", value: $vm.batchStartChapter, format: .number)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.center)
+                        .frame(width: 48)
+                        .padding(.vertical, 4)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 6))
+                    Text("～")
+                        .font(.caption)
+                    TextField("\(vm.book.chapters.count)", value: $vm.batchEndChapter, format: .number)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.center)
+                        .frame(width: 56)
+                        .padding(.vertical, 4)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 6))
+                    Text("章")
+                        .font(.caption)
+                    Spacer()
+                    Stepper("预读 \(vm.preloadAheadCount) 章", value: $vm.preloadAheadCount, in: 1...30)
+                        .font(.caption)
+                        .fixedSize()
                 }
             }
-            .font(.caption.weight(.semibold))
+
+            // 步骤主操作按钮
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    switch vm.step {
+                    case .detail:
+                        Button("抓取简介") { vm.scrapeDetail() }
+                            .buttonStyle(.borderedProminent)
+                        Button("下一步：目录页") { vm.switchStep(.catalog) }
+                            .buttonStyle(.bordered)
+                    case .catalog:
+                        Button("抓取全部标题") { vm.scrapeCatalog() }
+                            .buttonStyle(.borderedProminent)
+                        Button("下一步：正文页") { vm.switchStep(.content) }
+                            .buttonStyle(.bordered)
+                    case .content:
+                        Button("预览当前页") { vm.scrapeCurrentContent() }
+                            .buttonStyle(.bordered)
+                        if vm.isBatchFetching {
+                            Button("暂停抓取") { vm.stopBatchFetch() }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                        } else {
+                            Button("抓取范围") {
+                                vm.startBatchFetch(rangeOnly: true)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            Button("抓全部(\(vm.book.chapters.count))") {
+                                vm.startBatchFetch(rangeOnly: false)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        Button("边读边抓") { vm.switchStep(.result) }
+                            .buttonStyle(.bordered)
+                    case .result:
+                        EmptyView()
+                    }
+                }
+                .font(.caption.weight(.semibold))
+            }
 
             if vm.isBatchFetching {
                 ProgressView(value: vm.batchProgress)
@@ -223,7 +331,7 @@ public struct NovelParserRootView: View {
         .background(.ultraThinMaterial)
     }
 
-    // MARK: - 第 4 步：结果预览与导出
+    // MARK: - 第 4 步：结果预览与导出（支持点开即读 + 自动预加载后续章节）
     private var resultView: some View {
         List {
             Section("小说简介") {
@@ -240,30 +348,32 @@ public struct NovelParserRootView: View {
                 }
             }
 
-            Section("导出") {
+            Section("预加载与导出") {
+                Stepper("阅读时自动预加载后续 \(vm.preloadAheadCount) 章", value: $vm.preloadAheadCount, in: 1...30)
+                    .font(.subheadline)
+
                 HStack(spacing: 12) {
                     Button("导出 TXT") {
                         if let url = vm.exportTXTURL() {
-                            shareURL = url
-                            showShareSheet = true
+                            exportItem = ExportFileItem(url: url)
                         }
                     }
                     .buttonStyle(.borderedProminent)
 
                     Button("导出 JSON") {
                         if let url = vm.exportJSONURL() {
-                            shareURL = url
-                            showShareSheet = true
+                            exportItem = ExportFileItem(url: url)
                         }
                     }
                     .buttonStyle(.bordered)
                 }
             }
 
-            Section("章节列表（已抓取 \(vm.book.fetchedCount)/\(vm.book.chapters.count)）") {
-                ForEach(vm.book.chapters) { chapter in
+            Section("章节列表（已缓存 \(vm.book.fetchedCount)/\(vm.book.chapters.count)，点开即边读边预加载）") {
+                ForEach(Array(vm.book.chapters.enumerated()), id: \.element.id) { idx, chapter in
                     Button {
-                        selectedChapter = chapter
+                        readerTarget = ReaderTarget(id: idx)
+                        vm.openChapterForReading(at: idx)
                     } label: {
                         HStack {
                             Text("\(chapter.index). \(chapter.title)")
@@ -276,7 +386,7 @@ public struct NovelParserRootView: View {
                             } else if chapter.error != nil {
                                 Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
                             } else {
-                                Image(systemName: "circle").foregroundColor(.secondary)
+                                Image(systemName: "arrow.down.circle").foregroundColor(.secondary)
                             }
                         }
                     }
@@ -288,8 +398,21 @@ public struct NovelParserRootView: View {
 
 private struct ShareSheet: UIViewControllerRepresentable {
     let items: [Any]
+
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let vc = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        // iPad 兼容：防止 popover 位置异常或空白弹窗
+        if let pop = vc.popoverPresentationController {
+            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            let rootView = scene?.windows.first(where: \.isKeyWindow)?.rootViewController?.view
+            pop.sourceView = rootView
+            if let rootView {
+                pop.sourceRect = CGRect(x: rootView.bounds.midX, y: rootView.bounds.midY, width: 1, height: 1)
+            }
+            pop.permittedArrowDirections = []
+        }
+        return vc
     }
+
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
