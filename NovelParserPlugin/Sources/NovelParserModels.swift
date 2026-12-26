@@ -213,13 +213,65 @@ public struct ReplaceRule: Codable, Identifiable, Equatable {
     ]
 }
 
-// MARK: - 阅读模式背景主题 & 简繁转换
+// MARK: - 文字与背景自定义颜色对
+public struct ThemeColorPair: Codable, Equatable {
+    public var textHex: String
+    public var bgHex: String
+
+    public init(textHex: String, bgHex: String) {
+        self.textHex = textHex
+        self.bgHex = bgHex
+    }
+}
+
+// MARK: - 阅读模式背景主题（微信读书 / 预设1~5 / 自定义，均支持长按自定义）
 public enum ReaderTheme: String, Codable, CaseIterable, Identifiable {
-    case paper = "纸色"
-    case parchment = "羊皮"
-    case green = "护眼"
-    case gray = "浅灰"
-    case night = "夜间"
+    case weread = "微信读书"
+    case preset1 = "预设1"
+    case preset2 = "预设2"
+    case preset3 = "预设3"
+    case preset4 = "预设4"
+    case preset5 = "预设5"
+    case custom = "自定义"
+
+    public var id: String { rawValue }
+
+    public var defaultColors: ThemeColorPair {
+        switch self {
+        case .weread:  return ThemeColorPair(textHex: "#1F1F1F", bgHex: "#F3F1EC")
+        case .preset1: return ThemeColorPair(textHex: "#2B2620", bgHex: "#F6EFE0")
+        case .preset2: return ThemeColorPair(textHex: "#3B2F23", bgHex: "#EADDC1")
+        case .preset3: return ThemeColorPair(textHex: "#1E2E22", bgHex: "#CCE8CF")
+        case .preset4: return ThemeColorPair(textHex: "#1E1F22", bgHex: "#D6D8DB")
+        case .preset5: return ThemeColorPair(textHex: "#D1D1D6", bgHex: "#1C1C1E")
+        case .custom:  return ThemeColorPair(textHex: "#1C1C1E", bgHex: "#FFFFFF")
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        if let exact = ReaderTheme(rawValue: raw) {
+            self = exact
+            return
+        }
+        switch raw {
+        case "纸色": self = .preset1
+        case "羊皮": self = .preset2
+        case "护眼": self = .preset3
+        case "浅灰": self = .preset4
+        case "夜间": self = .preset5
+        default: self = .weread
+        }
+    }
+}
+
+// MARK: - 翻页动画（覆盖 / 滑动 / 仿真 / 滚动 / 无动画）
+public enum PageTurnAnimation: String, Codable, CaseIterable, Identifiable {
+    case cover = "覆盖"
+    case slide = "滑动"
+    case simulation = "仿真"
+    case scroll = "滚动"
+    case none = "无动画"
 
     public var id: String { rawValue }
 }
@@ -295,19 +347,22 @@ public enum ChineseScriptMode: String, Codable, CaseIterable, Identifiable {
     public var id: String { rawValue }
 }
 
-// MARK: - 持久化阅读排版设置（对标 Legado readConfig）
+// MARK: - 持久化阅读界面设置（对标 Legado readConfig）
 public struct ReaderSettings: Codable, Equatable {
     public var fontSize: Double = 18
+    public var letterSpacing: Double = 0
     public var lineSpacing: Double = 8
     public var paragraphSpacing: Double = 12
     public var horizontalPadding: Double = 22
     public var firstLineIndent: Bool = true
-    public var theme: ReaderTheme = .paper
+    public var theme: ReaderTheme = .weread
+    public var themeOverrides: [String: ThemeColorPair] = [:]
     public var scriptMode: ChineseScriptMode = .original
     public var keepScreenAwake: Bool = false
     public var enableImageOCR: Bool = true
     public var speechRate: Float = 0.50
-    public var pageMode: ReaderPageMode = .scroll
+    public var pageMode: ReaderPageMode = .tapPage
+    public var pageAnimation: PageTurnAnimation = .cover
     public var autoScrollSpeed: Double = 36
     public var boldText: Bool = false
     public var clickZones: ClickZoneConfig = ClickZoneConfig()
@@ -317,19 +372,35 @@ public struct ReaderSettings: Codable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 18
+        letterSpacing = try c.decodeIfPresent(Double.self, forKey: .letterSpacing) ?? 0
         lineSpacing = try c.decodeIfPresent(Double.self, forKey: .lineSpacing) ?? 8
         paragraphSpacing = try c.decodeIfPresent(Double.self, forKey: .paragraphSpacing) ?? 12
         horizontalPadding = try c.decodeIfPresent(Double.self, forKey: .horizontalPadding) ?? 22
         firstLineIndent = try c.decodeIfPresent(Bool.self, forKey: .firstLineIndent) ?? true
-        theme = try c.decodeIfPresent(ReaderTheme.self, forKey: .theme) ?? .paper
+        theme = try c.decodeIfPresent(ReaderTheme.self, forKey: .theme) ?? .weread
+        themeOverrides = try c.decodeIfPresent([String: ThemeColorPair].self, forKey: .themeOverrides) ?? [:]
         scriptMode = try c.decodeIfPresent(ChineseScriptMode.self, forKey: .scriptMode) ?? .original
         keepScreenAwake = try c.decodeIfPresent(Bool.self, forKey: .keepScreenAwake) ?? false
         enableImageOCR = try c.decodeIfPresent(Bool.self, forKey: .enableImageOCR) ?? true
         speechRate = try c.decodeIfPresent(Float.self, forKey: .speechRate) ?? 0.50
-        pageMode = try c.decodeIfPresent(ReaderPageMode.self, forKey: .pageMode) ?? .scroll
+        let decodedPageMode = try c.decodeIfPresent(ReaderPageMode.self, forKey: .pageMode) ?? .tapPage
+        pageMode = decodedPageMode
+        pageAnimation = try c.decodeIfPresent(PageTurnAnimation.self, forKey: .pageAnimation) ?? (decodedPageMode == .scroll ? .scroll : .cover)
         autoScrollSpeed = try c.decodeIfPresent(Double.self, forKey: .autoScrollSpeed) ?? 36
         boldText = try c.decodeIfPresent(Bool.self, forKey: .boldText) ?? false
         clickZones = try c.decodeIfPresent(ClickZoneConfig.self, forKey: .clickZones) ?? ClickZoneConfig()
+    }
+
+    public func colors(for t: ReaderTheme) -> ThemeColorPair {
+        return themeOverrides[t.rawValue] ?? t.defaultColors
+    }
+
+    public mutating func setColors(_ pair: ThemeColorPair, for t: ReaderTheme) {
+        themeOverrides[t.rawValue] = pair
+    }
+
+    public mutating func resetColors(for t: ReaderTheme) {
+        themeOverrides.removeValue(forKey: t.rawValue)
     }
 
     public func formatText(_ raw: String, rules: [ReplaceRule]) -> String {

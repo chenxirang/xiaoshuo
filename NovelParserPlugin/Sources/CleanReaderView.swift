@@ -2,20 +2,53 @@ import SwiftUI
 import AVFoundation
 import UIKit
 
-// MARK: - 真实分页引擎（按当前屏幕尺寸与排版参数精确切分章节为多页）
+// MARK: - Color Hex 互转辅助
+private extension Color {
+    init(hexString: String, fallback: Color = .primary) {
+        let cleaned = hexString.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "#", with: "")
+        guard cleaned.count == 6, let value = UInt64(cleaned, radix: 16) else {
+            self = fallback
+            return
+        }
+        let r = Double((value & 0xFF0000) >> 16) / 255.0
+        let g = Double((value & 0x00FF00) >> 8) / 255.0
+        let b = Double(value & 0x0000FF) / 255.0
+        self = Color(red: r, green: g, blue: b)
+    }
+
+    func toHexString() -> String {
+        let uiColor = UIColor(self)
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        guard uiColor.getRed(&r, green: &g, blue: &b, alpha: &a) else {
+            return "#000000"
+        }
+        return String(
+            format: "#%02X%02X%02X",
+            Int(max(0, min(255, round(r * 255)))),
+            Int(max(0, min(255, round(g * 255)))),
+            Int(max(0, min(255, round(b * 255))))
+        )
+    }
+}
+
+// MARK: - 真实分页引擎（按当前屏幕尺寸与字号/字距/行距/段距精确切分章节为多页）
 private enum TextPaginator {
     static func paginate(
         paragraphs: [String],
         title: String,
         size: CGSize,
         fontSize: Double,
+        letterSpacing: Double,
         lineSpacing: Double,
         paragraphSpacing: Double,
         horizontalPadding: Double,
         bold: Bool
     ) -> [[String]] {
         let usableWidth = max(120, size.width - horizontalPadding * 2)
-        // 预留顶部/底部安全边距与页脚高度
         let usableHeight = max(200, size.height - 130)
 
         let bodyFont = UIFont.systemFont(ofSize: CGFloat(fontSize), weight: bold ? .semibold : .regular)
@@ -25,8 +58,15 @@ private enum TextPaginator {
         style.lineSpacing = CGFloat(lineSpacing)
         style.lineBreakMode = .byWordWrapping
 
-        let bodyAttrs: [NSAttributedString.Key: Any] = [.font: bodyFont, .paragraphStyle: style]
-        let titleAttrs: [NSAttributedString.Key: Any] = [.font: titleFont, .paragraphStyle: style]
+        let bodyAttrs: [NSAttributedString.Key: Any] = [
+            .font: bodyFont,
+            .paragraphStyle: style,
+            .kern: CGFloat(letterSpacing)
+        ]
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: titleFont,
+            .paragraphStyle: style
+        ]
 
         func measureHeight(_ text: String, attrs: [NSAttributedString.Key: Any]) -> CGFloat {
             let rect = (text as NSString).boundingRect(
@@ -40,15 +80,12 @@ private enum TextPaginator {
 
         var pages: [[String]] = []
         var currentPage: [String] = []
-        // 第一页给标题预留高度
         var usedHeight: CGFloat = measureHeight(title, attrs: titleAttrs) + 20
-
         let gap = CGFloat(paragraphSpacing)
 
         for paragraph in paragraphs {
             let pHeight = measureHeight(paragraph, attrs: bodyAttrs)
 
-            // 如果单段本身超过整页，按字符切分避免截断
             if pHeight > usableHeight && paragraph.count > 40 {
                 if !currentPage.isEmpty {
                     pages.append(currentPage)
@@ -116,7 +153,7 @@ private enum TextPaginator {
     }
 }
 
-// MARK: - 系统原生语音朗读（对标 Legado 听书，零第三方依赖）
+// MARK: - 系统原生语音朗读
 @MainActor
 private final class NovelSpeechReader: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
@@ -170,7 +207,25 @@ private final class NovelSpeechReader: NSObject, ObservableObject, AVSpeechSynth
     }
 }
 
-// MARK: - 纯净阅读器（真实分页 + 九宫格点击区域设置 + 目录/书签抽屉 + 听书 + 净化 + 搜索 + OCR）
+// MARK: - 仿真翻页 3D 修饰器
+private struct PageCurlModifier: ViewModifier {
+    let angle: Double
+    let anchor: UnitPoint
+    let opacity: Double
+
+    func body(content: Content) -> some View {
+        content
+            .rotation3DEffect(
+                .degrees(angle),
+                axis: (x: 0, y: 1, z: 0),
+                anchor: anchor,
+                perspective: 0.45
+            )
+            .opacity(opacity)
+    }
+}
+
+// MARK: - 纯净阅读器（真实分页 + 5 种翻页动画 + 微信读书/预设1~5/自定义长按改色 + 界面设置）
 public struct CleanReaderView: View {
     @ObservedObject var vm: NovelParserViewModel
     let onClose: () -> Void
@@ -180,40 +235,90 @@ public struct CleanReaderView: View {
     @State private var showCatalogDrawer = false
     @State private var drawerTab = 0
     @State private var reverseCatalog = false
-    @State private var showTypographyPanel = false
+    @State private var showInterfacePanel = false
     @State private var showReplaceRulesSheet = false
     @State private var showClickZoneSheet = false
     @State private var showSearchSheet = false
+    @State private var editingTheme: ReaderTheme?
     @State private var searchQuery = ""
     @State private var sleepMinutesRemaining: Int = 0
     @State private var sleepTimerTask: Task<Void, Never>?
 
-    // 真实分页状态
+    // 真实分页 & 翻页方向状态
     @State private var currentPageIndex: Int = 0
     @State private var goToLastPageOnLoad: Bool = false
+    @State private var isPagingForward: Bool = true
 
     public init(vm: NovelParserViewModel, onClose: @escaping () -> Void) {
         self.vm = vm
         self.onClose = onClose
     }
 
+    private var activeColors: ThemeColorPair {
+        vm.readerSettings.colors(for: vm.readerSettings.theme)
+    }
+
     private var bgColor: Color {
-        switch vm.readerSettings.theme {
-        case .paper: return Color(red: 0.96, green: 0.94, blue: 0.89)
-        case .parchment: return Color(red: 0.92, green: 0.87, blue: 0.75)
-        case .green: return Color(red: 0.80, green: 0.91, blue: 0.81)
-        case .gray: return Color(red: 0.84, green: 0.85, blue: 0.86)
-        case .night: return Color(red: 0.11, green: 0.11, blue: 0.12)
-        }
+        Color(hexString: activeColors.bgHex, fallback: Color(red: 0.95, green: 0.94, blue: 0.92))
     }
 
     private var fgColor: Color {
-        vm.readerSettings.theme == .night ? Color(white: 0.82) : Color(red: 0.16, green: 0.16, blue: 0.17)
+        Color(hexString: activeColors.textHex, fallback: Color(white: 0.14))
     }
 
     private var currentTitle: String {
         guard vm.book.chapters.indices.contains(vm.activeReaderIndex) else { return "阅读" }
         return vm.book.chapters[vm.activeReaderIndex].title
+    }
+
+    private var pageTransition: AnyTransition {
+        switch vm.readerSettings.pageAnimation {
+        case .cover:
+            return isPagingForward
+                ? .asymmetric(insertion: .move(edge: .trailing), removal: .opacity)
+                : .asymmetric(insertion: .opacity, removal: .move(edge: .trailing))
+        case .slide:
+            return isPagingForward
+                ? .asymmetric(insertion: .move(edge: .trailing), removal: .move(edge: .leading))
+                : .asymmetric(insertion: .move(edge: .leading), removal: .move(edge: .trailing))
+        case .simulation:
+            return isPagingForward
+                ? .asymmetric(
+                    insertion: .modifier(
+                        active: PageCurlModifier(angle: 70, anchor: .trailing, opacity: 0.25),
+                        identity: PageCurlModifier(angle: 0, anchor: .trailing, opacity: 1)
+                    ),
+                    removal: .modifier(
+                        active: PageCurlModifier(angle: -70, anchor: .leading, opacity: 0.2),
+                        identity: PageCurlModifier(angle: 0, anchor: .leading, opacity: 1)
+                    )
+                )
+                : .asymmetric(
+                    insertion: .modifier(
+                        active: PageCurlModifier(angle: -70, anchor: .leading, opacity: 0.25),
+                        identity: PageCurlModifier(angle: 0, anchor: .leading, opacity: 1)
+                    ),
+                    removal: .modifier(
+                        active: PageCurlModifier(angle: 70, anchor: .trailing, opacity: 0.2),
+                        identity: PageCurlModifier(angle: 0, anchor: .trailing, opacity: 1)
+                    )
+                )
+        case .scroll, .none:
+            return .identity
+        }
+    }
+
+    private func performPageChange(_ updates: () -> Void) {
+        switch vm.readerSettings.pageAnimation {
+        case .cover:
+            withAnimation(.easeOut(duration: 0.26), updates)
+        case .slide:
+            withAnimation(.easeInOut(duration: 0.25), updates)
+        case .simulation:
+            withAnimation(.easeInOut(duration: 0.36), updates)
+        case .scroll, .none:
+            updates()
+        }
     }
 
     public var body: some View {
@@ -224,6 +329,7 @@ public struct CleanReaderView: View {
                 title: currentTitle,
                 size: geo.size,
                 fontSize: vm.readerSettings.fontSize,
+                letterSpacing: vm.readerSettings.letterSpacing,
                 lineSpacing: vm.readerSettings.lineSpacing,
                 paragraphSpacing: vm.readerSettings.paragraphSpacing,
                 horizontalPadding: vm.readerSettings.horizontalPadding,
@@ -234,25 +340,27 @@ public struct CleanReaderView: View {
             ZStack(alignment: .leading) {
                 bgColor.ignoresSafeArea()
 
-                if vm.readerSettings.pageMode == .tapPage {
-                    // 真实分页模式 + 九宫格点击区域
-                    pagedContentView(pages: pages, safePage: safePage)
-                        .overlay {
-                            if !showControls && !showCatalogDrawer {
-                                clickZoneOverlay(totalPages: pages.count)
-                            }
+                if vm.readerSettings.pageAnimation != .scroll {
+                    ZStack {
+                        pagedContentView(pages: pages, safePage: safePage)
+                            .background(bgColor)
+                            .id("\(vm.activeReaderIndex)-\(safePage)")
+                            .transition(pageTransition)
+                    }
+                    .clipped()
+                    .overlay {
+                        if !showControls && !showCatalogDrawer {
+                            clickZoneOverlay(totalPages: pages.count)
                         }
+                    }
                 } else {
-                    // 连续滚动模式 + 九宫格点击呼出菜单/翻章
                     scrollContentView(paragraphs: paragraphs)
                 }
 
-                // 顶部 & 底部控制栏
                 if showControls && !showCatalogDrawer {
                     controlsOverlay(currentPage: safePage, totalPages: pages.count)
                 }
 
-                // 左侧滑出目录 / 书签抽屉
                 if showCatalogDrawer {
                     catalogDrawerOverlay
                 }
@@ -264,6 +372,7 @@ public struct CleanReaderView: View {
                         title: currentTitle,
                         size: geo.size,
                         fontSize: vm.readerSettings.fontSize,
+                        letterSpacing: vm.readerSettings.letterSpacing,
                         lineSpacing: vm.readerSettings.lineSpacing,
                         paragraphSpacing: vm.readerSettings.paragraphSpacing,
                         horizontalPadding: vm.readerSettings.horizontalPadding,
@@ -280,6 +389,19 @@ public struct CleanReaderView: View {
         .sheet(isPresented: $showClickZoneSheet) {
             ClickZoneSettingsSheet(config: $vm.readerSettings.clickZones)
         }
+        .sheet(item: $editingTheme) { theme in
+            ThemeColorEditorSheet(
+                theme: theme,
+                currentPair: vm.readerSettings.colors(for: theme),
+                onSave: { newPair in
+                    vm.readerSettings.setColors(newPair, for: theme)
+                    vm.readerSettings.theme = theme
+                },
+                onReset: {
+                    vm.readerSettings.resetColors(for: theme)
+                }
+            )
+        }
         .sheet(isPresented: $showSearchSheet) {
             inBookSearchSheet
         }
@@ -287,6 +409,7 @@ public struct CleanReaderView: View {
             UIApplication.shared.isIdleTimerDisabled = vm.readerSettings.keepScreenAwake
             speech.onFinishedChapter = {
                 if vm.activeReaderIndex + 1 < vm.book.chapters.count {
+                    isPagingForward = true
                     goToLastPageOnLoad = false
                     currentPageIndex = 0
                     vm.openChapterForReading(at: vm.activeReaderIndex + 1)
@@ -307,7 +430,6 @@ public struct CleanReaderView: View {
     // MARK: - 分页正文视图
     private func pagedContentView(pages: [[String]], safePage: Int) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 顶部细页眉
             HStack {
                 Text(currentTitle)
                     .font(.caption2)
@@ -319,7 +441,6 @@ public struct CleanReaderView: View {
             .padding(.top, 14)
             .padding(.bottom, 8)
 
-            // 正文页内容
             Group {
                 if vm.isFetchingSingleChapter && vm.activeReaderText.isEmpty {
                     VStack(spacing: 12) {
@@ -347,6 +468,7 @@ public struct CleanReaderView: View {
                         ForEach(Array(pages[safePage].enumerated()), id: \.offset) { _, p in
                             Text(p)
                                 .font(.system(size: vm.readerSettings.fontSize, weight: vm.readerSettings.boldText ? .semibold : .regular))
+                                .tracking(CGFloat(vm.readerSettings.letterSpacing))
                                 .lineSpacing(vm.readerSettings.lineSpacing)
                                 .foregroundColor(fgColor)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -357,7 +479,6 @@ public struct CleanReaderView: View {
                 }
             }
 
-            // 底部细页脚（页码 / 章节进度）
             HStack {
                 Text("\(vm.activeReaderIndex + 1)/\(vm.book.chapters.count) 章")
                     .font(.caption2)
@@ -402,6 +523,7 @@ public struct CleanReaderView: View {
                         ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, p in
                             Text(p)
                                 .font(.system(size: vm.readerSettings.fontSize, weight: vm.readerSettings.boldText ? .semibold : .regular))
+                                .tracking(CGFloat(vm.readerSettings.letterSpacing))
                                 .lineSpacing(vm.readerSettings.lineSpacing)
                                 .foregroundColor(fgColor)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -411,6 +533,7 @@ public struct CleanReaderView: View {
                     HStack(spacing: 12) {
                         Button("上一章") {
                             speech.stop()
+                            isPagingForward = false
                             currentPageIndex = 0
                             vm.openChapterForReading(at: vm.activeReaderIndex - 1)
                             proxy.scrollTo("top", anchor: .top)
@@ -422,6 +545,7 @@ public struct CleanReaderView: View {
 
                         Button("下一章") {
                             speech.stop()
+                            isPagingForward = true
                             currentPageIndex = 0
                             vm.openChapterForReading(at: vm.activeReaderIndex + 1)
                             proxy.scrollTo("top", anchor: .top)
@@ -437,8 +561,8 @@ public struct CleanReaderView: View {
             }
             .onTapGesture {
                 withAnimation(.easeInOut(duration: 0.2)) {
-                    if showTypographyPanel {
-                        showTypographyPanel = false
+                    if showInterfacePanel {
+                        showInterfacePanel = false
                     } else {
                         showControls.toggle()
                     }
@@ -477,24 +601,33 @@ public struct CleanReaderView: View {
             withAnimation(.easeInOut(duration: 0.2)) { showControls = true }
         case .nextPage:
             if currentPageIndex + 1 < totalPages {
-                currentPageIndex += 1
+                isPagingForward = true
+                performPageChange { currentPageIndex += 1 }
             } else if vm.activeReaderIndex + 1 < vm.book.chapters.count {
                 speech.stop()
+                isPagingForward = true
                 goToLastPageOnLoad = false
-                currentPageIndex = 0
-                vm.openChapterForReading(at: vm.activeReaderIndex + 1)
+                performPageChange {
+                    currentPageIndex = 0
+                    vm.openChapterForReading(at: vm.activeReaderIndex + 1)
+                }
             }
         case .prevPage:
             if currentPageIndex > 0 {
-                currentPageIndex -= 1
+                isPagingForward = false
+                performPageChange { currentPageIndex -= 1 }
             } else if vm.activeReaderIndex > 0 {
                 speech.stop()
+                isPagingForward = false
                 goToLastPageOnLoad = true
-                vm.openChapterForReading(at: vm.activeReaderIndex - 1)
+                performPageChange {
+                    vm.openChapterForReading(at: vm.activeReaderIndex - 1)
+                }
             }
         case .nextChapter:
             if vm.activeReaderIndex + 1 < vm.book.chapters.count {
                 speech.stop()
+                isPagingForward = true
                 goToLastPageOnLoad = false
                 currentPageIndex = 0
                 vm.openChapterForReading(at: vm.activeReaderIndex + 1)
@@ -502,6 +635,7 @@ public struct CleanReaderView: View {
         case .prevChapter:
             if vm.activeReaderIndex > 0 {
                 speech.stop()
+                isPagingForward = false
                 goToLastPageOnLoad = false
                 currentPageIndex = 0
                 vm.openChapterForReading(at: vm.activeReaderIndex - 1)
@@ -567,21 +701,20 @@ public struct CleanReaderView: View {
             .padding(.vertical, 10)
             .background(.ultraThinMaterial)
 
-            // 点击空白处收回控制栏
             Color.clear
                 .contentShape(Rectangle())
                 .onTapGesture {
                     withAnimation(.easeInOut(duration: 0.2)) {
-                        if showTypographyPanel {
-                            showTypographyPanel = false
+                        if showInterfacePanel {
+                            showInterfacePanel = false
                         } else {
                             showControls = false
                         }
                     }
                 }
 
-            if showTypographyPanel {
-                typographyPanel
+            if showInterfacePanel {
+                interfacePanel
             }
 
             if speech.isSpeaking {
@@ -614,6 +747,7 @@ public struct CleanReaderView: View {
                     HStack(spacing: 10) {
                         Button("上一章") {
                             speech.stop()
+                            isPagingForward = false
                             currentPageIndex = 0
                             vm.openChapterForReading(at: vm.activeReaderIndex - 1)
                         }
@@ -637,6 +771,7 @@ public struct CleanReaderView: View {
 
                         Button("下一章") {
                             speech.stop()
+                            isPagingForward = true
                             currentPageIndex = 0
                             vm.openChapterForReading(at: vm.activeReaderIndex + 1)
                         }
@@ -652,15 +787,11 @@ public struct CleanReaderView: View {
                     } label: { Label("目录", systemImage: "list.bullet") }
                     Spacer()
                     Button {
-                        withAnimation(.easeInOut(duration: 0.18)) { showTypographyPanel.toggle() }
-                    } label: { Label("排版", systemImage: "slider.horizontal.3") }
+                        withAnimation(.easeInOut(duration: 0.18)) { showInterfacePanel.toggle() }
+                    } label: { Label("界面", systemImage: "slider.horizontal.3") }
                     Spacer()
                     Button { showReplaceRulesSheet = true } label: {
                         Label("净化", systemImage: "wand.and.stars")
-                    }
-                    Spacer()
-                    Button { showClickZoneSheet = true } label: {
-                        Label("区域", systemImage: "square.grid.3x3")
                     }
                 }
                 .font(.subheadline.weight(.medium))
@@ -771,72 +902,126 @@ public struct CleanReaderView: View {
         }
     }
 
-    // MARK: - 排版面板
-    private var typographyPanel: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack(spacing: 8) {
-                ForEach(ReaderTheme.allCases) { t in
-                    Button(t.rawValue) { vm.readerSettings.theme = t }
-                        .font(.caption.weight(vm.readerSettings.theme == t ? .bold : .regular))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(vm.readerSettings.theme == t ? Color.blue : Color.gray.opacity(0.2), in: Capsule())
-                        .foregroundColor(vm.readerSettings.theme == t ? .white : .primary)
-                }
-            }
-
-            HStack {
-                Text("字号 \(Int(vm.readerSettings.fontSize))").font(.caption).frame(width: 58, alignment: .leading)
-                Slider(value: $vm.readerSettings.fontSize, in: 14...30, step: 1)
-            }
-            HStack {
-                Text("行距 \(Int(vm.readerSettings.lineSpacing))").font(.caption).frame(width: 58, alignment: .leading)
-                Slider(value: $vm.readerSettings.lineSpacing, in: 4...20, step: 1)
-            }
-            HStack {
-                Text("段距 \(Int(vm.readerSettings.paragraphSpacing))").font(.caption).frame(width: 58, alignment: .leading)
-                Slider(value: $vm.readerSettings.paragraphSpacing, in: 4...26, step: 1)
-            }
-            HStack {
-                Text("边距 \(Int(vm.readerSettings.horizontalPadding))").font(.caption).frame(width: 58, alignment: .leading)
-                Slider(value: $vm.readerSettings.horizontalPadding, in: 12...40, step: 2)
-            }
-
-            HStack(spacing: 10) {
-                Picker("", selection: $vm.readerSettings.scriptMode) {
-                    ForEach(ChineseScriptMode.allCases) { m in Text(m.rawValue).tag(m) }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 112)
-
-                Toggle("缩进", isOn: $vm.readerSettings.firstLineIndent).font(.caption).fixedSize()
-                Toggle("加粗", isOn: $vm.readerSettings.boldText).font(.caption).fixedSize()
-                Toggle("常亮", isOn: $vm.readerSettings.keepScreenAwake).font(.caption).fixedSize()
-            }
-
-            HStack(spacing: 10) {
-                Text("翻页").font(.caption)
-                Picker("", selection: $vm.readerSettings.pageMode) {
-                    ForEach(ReaderPageMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
+    // MARK: - 界面设置面板（集中所有外观、间距、翻页动画、背景色与点击区域设置）
+    private var interfacePanel: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 12) {
+                // 文字颜色和背景（长按自定义）
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("文字颜色和背景（长按自定义）")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(ReaderTheme.allCases) { theme in
+                                let pair = vm.readerSettings.colors(for: theme)
+                                let selected = vm.readerSettings.theme == theme
+                                VStack(spacing: 4) {
+                                    Text("Aa")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(Color(hexString: pair.textHex))
+                                        .frame(width: 56, height: 34)
+                                        .background(Color(hexString: pair.bgHex), in: RoundedRectangle(cornerRadius: 8))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .stroke(selected ? Color.blue : Color.gray.opacity(0.35), lineWidth: selected ? 2 : 1)
+                                        )
+                                    Text(theme.rawValue)
+                                        .font(.caption2.weight(selected ? .bold : .regular))
+                                        .foregroundColor(selected ? .blue : .primary)
+                                }
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    vm.readerSettings.theme = theme
+                                }
+                                .onLongPressGesture(minimumDuration: 0.45) {
+                                    editingTheme = theme
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
                     }
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 165)
 
-                Button("点击区域") {
-                    showClickZoneSheet = true
+                // 字号 / 字距 / 行距 / 段距 / 边距
+                VStack(spacing: 8) {
+                    sliderRow(label: "字号", valueText: "\(Int(vm.readerSettings.fontSize))", value: $vm.readerSettings.fontSize, range: 14...32, step: 1)
+                    sliderRow(label: "字距", valueText: String(format: "%.1f", vm.readerSettings.letterSpacing), value: $vm.readerSettings.letterSpacing, range: -1...8, step: 0.5)
+                    sliderRow(label: "行距", valueText: "\(Int(vm.readerSettings.lineSpacing))", value: $vm.readerSettings.lineSpacing, range: 0...24, step: 1)
+                    sliderRow(label: "段距", valueText: "\(Int(vm.readerSettings.paragraphSpacing))", value: $vm.readerSettings.paragraphSpacing, range: 0...28, step: 1)
+                    sliderRow(label: "边距", valueText: "\(Int(vm.readerSettings.horizontalPadding))", value: $vm.readerSettings.horizontalPadding, range: 12...44, step: 2)
                 }
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.bordered)
 
-                Spacer()
+                // 翻页动画（覆盖 / 滑动 / 仿真 / 滚动 / 无动画）
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("翻页动画")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    HStack(spacing: 8) {
+                        ForEach(PageTurnAnimation.allCases) { anim in
+                            let selected = vm.readerSettings.pageAnimation == anim
+                            Button(anim.rawValue) {
+                                vm.readerSettings.pageAnimation = anim
+                                vm.readerSettings.pageMode = (anim == .scroll) ? .scroll : .tapPage
+                            }
+                            .font(.caption.weight(selected ? .bold : .regular))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(selected ? Color.blue : Color.gray.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
+                            .foregroundColor(selected ? .white : .primary)
+                        }
+                    }
+                }
 
-                Toggle("OCR", isOn: $vm.readerSettings.enableImageOCR).font(.caption).fixedSize()
+                // 简繁 / 缩进 / 加粗 / 常亮 / OCR / 点击区域
+                HStack(spacing: 10) {
+                    Picker("", selection: $vm.readerSettings.scriptMode) {
+                        ForEach(ChineseScriptMode.allCases) { m in Text(m.rawValue).tag(m) }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 112)
+
+                    Toggle("缩进", isOn: $vm.readerSettings.firstLineIndent).font(.caption).fixedSize()
+                    Toggle("加粗", isOn: $vm.readerSettings.boldText).font(.caption).fixedSize()
+                    Toggle("常亮", isOn: $vm.readerSettings.keepScreenAwake).font(.caption).fixedSize()
+                }
+
+                HStack(spacing: 12) {
+                    Button {
+                        showClickZoneSheet = true
+                    } label: {
+                        Label("点击区域设置", systemImage: "square.grid.3x3")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+
+                    Spacer()
+
+                    Toggle("图片OCR", isOn: $vm.readerSettings.enableImageOCR)
+                        .font(.caption)
+                        .fixedSize()
+                }
             }
+            .padding(14)
         }
-        .padding(14)
+        .frame(maxHeight: 390)
         .background(.ultraThinMaterial)
+    }
+
+    private func sliderRow(
+        label: String,
+        valueText: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        step: Double
+    ) -> some View {
+        HStack {
+            Text("\(label) \(valueText)")
+                .font(.caption)
+                .monospacedDigit()
+                .frame(width: 68, alignment: .leading)
+            Slider(value: value, in: range, step: step)
+        }
     }
 
     private func startSleepTimer(minutes: Int) {
@@ -890,7 +1075,71 @@ public struct CleanReaderView: View {
     }
 }
 
-// MARK: - 九宫格点击区域设置（对标 Legado 点击区域设置）
+// MARK: - 主题颜色自定义 Sheet（长按任一预设弹出）
+private struct ThemeColorEditorSheet: View {
+    let theme: ReaderTheme
+    let currentPair: ThemeColorPair
+    let onSave: (ThemeColorPair) -> Void
+    let onReset: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var textColor: Color = .primary
+    @State private var bgColor: Color = .white
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("实时预览") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("第 1 章 预览")
+                            .font(.headline)
+                            .foregroundColor(textColor)
+                        Text("　　长按任意主题色块即可自由修改文字颜色与背景颜色，保存后自动应用到阅读界面。")
+                            .font(.subheadline)
+                            .foregroundColor(textColor)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+                    .background(bgColor, in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                Section("颜色设置") {
+                    ColorPicker("文字颜色", selection: $textColor, supportsOpacity: false)
+                    ColorPicker("背景颜色", selection: $bgColor, supportsOpacity: false)
+                }
+
+                Section {
+                    Button("恢复「\(theme.rawValue)」默认配色") {
+                        let def = theme.defaultColors
+                        textColor = Color(hexString: def.textHex)
+                        bgColor = Color(hexString: def.bgHex)
+                        onReset()
+                    }
+                    .foregroundColor(.orange)
+                }
+            }
+            .navigationTitle("自定义：\(theme.rawValue)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        onSave(ThemeColorPair(textHex: textColor.toHexString(), bgHex: bgColor.toHexString()))
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                textColor = Color(hexString: currentPair.textHex)
+                bgColor = Color(hexString: currentPair.bgHex)
+            }
+        }
+    }
+}
+
+// MARK: - 九宫格点击区域设置
 private struct ClickZoneSettingsSheet: View {
     @Binding var config: ClickZoneConfig
     @Environment(\.dismiss) private var dismiss
@@ -898,7 +1147,7 @@ private struct ClickZoneSettingsSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 16) {
-                Text("点击屏幕各区域可触发对应操作（仅在「点击翻页」模式下生效）")
+                Text("点击屏幕各区域可触发对应操作（非「滚动」模式下生效）")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .padding(.top, 8)
@@ -955,7 +1204,7 @@ private struct ClickZoneSettingsSheet: View {
     }
 }
 
-// MARK: - 净化替换规则管理 Sheet（对标 Legado replaceRule）
+// MARK: - 净化替换规则管理 Sheet
 private struct ReplaceRulesSheet: View {
     @Binding var rules: [ReplaceRule]
     @Environment(\.dismiss) private var dismiss
