@@ -86,17 +86,113 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
         openChapterForReading(at: activeReaderIndex)
     }
 
+    // MARK: - 书架管理（含磁盘持久化）
+    public func isInBookshelf() -> Bool {
+        let key = bookStorageKey
+        return !key.isEmpty && bookshelf.contains { $0.id == key }
+    }
+
+    public func saveCurrentBookToBookshelf() {
+        guard !book.chapters.isEmpty else {
+            statusMessage = "请先抓取目录后再加入书架"
+            return
+        }
+        let key = bookStorageKey
+        NovelStorage.shared.saveChapterCache(bookKey: key, contents: chapterContents)
+        let entry = BookshelfBook(
+            book: book,
+            domain: rule.domain,
+            contentSelector: rule.contentSelector,
+            cachedCount: fetchedURLs.count,
+            lastChapterIndex: activeReaderIndex,
+            updatedAt: Date()
+        )
+        if let idx = bookshelf.firstIndex(where: { $0.id == entry.id }) {
+            bookshelf[idx] = entry
+        } else {
+            bookshelf.insert(entry, at: 0)
+        }
+        bookshelf.sort { $0.updatedAt > $1.updatedAt }
+        NovelStorage.shared.saveBookshelf(bookshelf)
+        statusMessage = "已保存到书架（已缓存 \(fetchedURLs.count)/\(book.chapters.count) 章）"
+    }
+
+    public func openFromBookshelf(_ entry: BookshelfBook) {
+        stopBatchFetch()
+        book = entry.book
+        let key = entry.id
+        if let savedRule = NovelStorage.shared.loadRules()[entry.domain] {
+            rule = savedRule
+        } else {
+            var r = NovelSiteRule(domain: entry.domain)
+            r.contentSelector = entry.contentSelector
+            rule = r
+        }
+        let cached = NovelStorage.shared.loadChapterCache(bookKey: key)
+        chapterContents = cached
+        fetchedURLs = Set(cached.keys)
+        errorURLs = [:]
+        currentURLString = entry.book.sourceURL
+        urlInput = entry.book.sourceURL
+        loadBookMetaExtras()
+        if book.chapters.indices.contains(entry.lastChapterIndex) {
+            activeReaderIndex = entry.lastChapterIndex
+        }
+        batchStartChapter = 1
+        batchEndChapter = min(max(1, book.chapters.count), 20)
+        step = .result
+        isPickMode = false
+        statusMessage = "已从书架打开「\(book.title)」"
+    }
+
+    public func removeFromBookshelf(_ entry: BookshelfBook) {
+        bookshelf.removeAll { $0.id == entry.id }
+        NovelStorage.shared.saveBookshelf(bookshelf)
+        NovelStorage.shared.deleteChapterCache(bookKey: entry.id)
+    }
+
+    public func persistCacheIfInBookshelf() {
+        guard isInBookshelf() else { return }
+        saveCurrentBookToBookshelf()
+    }
+
+    // MARK: - 书内全文搜索（搜索已缓存章节）
+    public struct SearchHit: Identifiable {
+        public let id = UUID()
+        public let chapterIndex: Int
+        public let chapterTitle: String
+        public let snippet: String
+    }
+
+    public func searchCachedChapters(query: String) -> [SearchHit] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+        var hits: [SearchHit] = []
+        for (idx, ch) in book.chapters.enumerated() {
+            guard let text = chapterContents[ch.url],
+                  let range = text.range(of: q, options: [.caseInsensitive]) else { continue }
+            let start = text.index(range.lowerBound, offsetBy: -18, limitedBy: text.startIndex) ?? text.startIndex
+            let end = text.index(range.upperBound, offsetBy: 36, limitedBy: text.endIndex) ?? text.endIndex
+            let snippet = String(text[start..<end]).replacingOccurrences(of: "\n", with: " ")
+            hits.append(SearchHit(chapterIndex: idx, chapterTitle: ch.title, snippet: snippet))
+            if hits.count >= 80 { break }
+        }
+        return hits
+    }
+
     @Published public var statusMessage: String = "输入小说网站网址并打开，点击右上角「阅读模式」标记规则"
     @Published public var previewText: String = ""
 
     // 批量 / 范围抓取与边读边预加载状态
     @Published public var isBatchFetching: Bool = false
     @Published public var batchProgress: Double = 0
-    @Published public var batchDelaySeconds: Double = 0.15
-    @Published public var maxConcurrency: Int = 4
+    @Published public var batchDelaySeconds: Double = 0.5
+    @Published public var preloadDelaySeconds: Double = 1.0
+    @Published public var maxConcurrency: Int = 3
     @Published public var batchStartChapter: Int = 1
     @Published public var batchEndChapter: Int = 20
     @Published public var preloadAheadCount: Int = 5
+    @Published public var bookshelf: [BookshelfBook] = NovelStorage.shared.loadBookshelf()
     private var stopBatchFlag: Bool = false
     private var preloadTask: Task<Void, Never>?
 
@@ -136,6 +232,8 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
         if newStep == .result {
             setPickMode(false)
         } else {
+            isPickMode = false
+            pendingPickInfo = nil
             syncPickModeToWeb()
             if newStep == .content,
                let firstChapter = book.chapters.first,
@@ -445,7 +543,7 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
         let removeSel = rule.removeSelectors
         let nextSel = rule.nextPageSelector
         let concurrency = max(1, min(6, maxConcurrency))
-        let delayNs = UInt64(max(0.05, batchDelaySeconds) * 1_000_000_000)
+        let delayNs = UInt64(max(0.05, preloadDelaySeconds) * 1_000_000_000)
 
         let total = book.chapters.count
         let lower = rangeOnly ? max(0, min(total - 1, batchStartChapter - 1)) : 0
@@ -572,6 +670,7 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
             isBatchFetching = false
             fastScraper = nil
             fallbackFetcher = nil
+            persistCacheIfInBookshelf()
             statusMessage = stopBatchFlag
                 ? "已暂停：已缓存 \(fetchedURLs.count)/\(total) 章"
                 : "抓取完成：已缓存 \(fetchedURLs.count)/\(total) 章"
@@ -627,18 +726,21 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
 
     private func triggerPreloadAhead(from startIndex: Int, contentSelector: String) {
         preloadTask?.cancel()
-        let count = max(1, min(30, preloadAheadCount))
+        let count = max(0, preloadAheadCount)
+        guard count > 0 else { return }
         let endIndex = min(book.chapters.count - 1, startIndex + count - 1)
         guard startIndex <= endIndex else { return }
 
+        let delayNs = UInt64(max(0.1, preloadDelaySeconds) * 1_000_000_000)
         preloadTask = Task { @MainActor in
             for idx in startIndex...endIndex {
                 if Task.isCancelled || isBatchFetching { break }
                 let url = book.chapters[idx].url
                 if fetchedURLs.contains(url) { continue }
                 await fetchSingleChapter(at: idx, contentSelector: contentSelector)
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                if delayNs > 0 { try? await Task.sleep(nanoseconds: delayNs) }
             }
+            persistCacheIfInBookshelf()
         }
     }
 

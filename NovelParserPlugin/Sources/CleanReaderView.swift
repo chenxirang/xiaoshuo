@@ -68,6 +68,10 @@ public struct CleanReaderView: View {
     @State private var reverseCatalog = false
     @State private var showTypographyPanel = false
     @State private var showReplaceRulesSheet = false
+    @State private var showSearchSheet = false
+    @State private var searchQuery = ""
+    @State private var sleepMinutesRemaining: Int = 0
+    @State private var sleepTimerTask: Task<Void, Never>?
 
     public init(vm: NovelParserViewModel, onClose: @escaping () -> Void) {
         self.vm = vm
@@ -159,6 +163,35 @@ public struct CleanReaderView: View {
                     .padding(.horizontal, vm.readerSettings.horizontalPadding)
                     .padding(.vertical, 64)
                 }
+                .overlay {
+                    if vm.readerSettings.pageMode == .tapPage && !showControls && !showCatalogDrawer {
+                        GeometryReader { geo in
+                            HStack(spacing: 0) {
+                                Color.clear.contentShape(Rectangle())
+                                    .frame(width: geo.size.width * 0.32)
+                                    .onTapGesture {
+                                        if vm.activeReaderIndex > 0 {
+                                            speech.stop()
+                                            vm.openChapterForReading(at: vm.activeReaderIndex - 1)
+                                        }
+                                    }
+                                Color.clear.contentShape(Rectangle())
+                                    .frame(width: geo.size.width * 0.36)
+                                    .onTapGesture {
+                                        withAnimation(.easeInOut(duration: 0.2)) { showControls = true }
+                                    }
+                                Color.clear.contentShape(Rectangle())
+                                    .frame(width: geo.size.width * 0.32)
+                                    .onTapGesture {
+                                        if vm.activeReaderIndex + 1 < vm.book.chapters.count {
+                                            speech.stop()
+                                            vm.openChapterForReading(at: vm.activeReaderIndex + 1)
+                                        }
+                                    }
+                            }
+                        }
+                    }
+                }
                 .onTapGesture {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         if showTypographyPanel {
@@ -205,6 +238,13 @@ public struct CleanReaderView: View {
                                 .font(.system(size: 18))
                         }
 
+                        // 书内搜索
+                        Button {
+                            showSearchSheet = true
+                        } label: {
+                            Image(systemName: "magnifyingglass").font(.system(size: 16))
+                        }
+
                         // 书签
                         Button {
                             vm.toggleBookmark(at: vm.activeReaderIndex)
@@ -224,6 +264,8 @@ public struct CleanReaderView: View {
                         // 关闭
                         Button {
                             speech.stop()
+                            sleepTimerTask?.cancel()
+                            vm.persistCacheIfInBookshelf()
                             onClose()
                         } label: {
                             Image(systemName: "xmark").font(.system(size: 16, weight: .semibold))
@@ -247,9 +289,20 @@ public struct CleanReaderView: View {
                             Text("语速")
                                 .font(.caption)
                             Slider(value: $vm.readerSettings.speechRate, in: 0.35...0.65)
-                            Button("停止朗读") { speech.stop() }
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.red)
+                            Menu(sleepMinutesRemaining > 0 ? "定时\(sleepMinutesRemaining)m" : "定时") {
+                                Button("不定时") { startSleepTimer(minutes: 0) }
+                                Button("15 分钟") { startSleepTimer(minutes: 15) }
+                                Button("30 分钟") { startSleepTimer(minutes: 30) }
+                                Button("60 分钟") { startSleepTimer(minutes: 60) }
+                            }
+                            .font(.caption.weight(.medium))
+                            Button("停止") {
+                                sleepTimerTask?.cancel()
+                                sleepMinutesRemaining = 0
+                                speech.stop()
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.red)
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
@@ -426,6 +479,9 @@ public struct CleanReaderView: View {
         .sheet(isPresented: $showReplaceRulesSheet) {
             ReplaceRulesSheet(rules: $vm.replaceRules)
         }
+        .sheet(isPresented: $showSearchSheet) {
+            inBookSearchSheet
+        }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = vm.readerSettings.keepScreenAwake
             speech.onFinishedChapter = {
@@ -439,7 +495,65 @@ public struct CleanReaderView: View {
         }
         .onDisappear {
             speech.stop()
+            sleepTimerTask?.cancel()
+            vm.persistCacheIfInBookshelf()
             UIApplication.shared.isIdleTimerDisabled = false
+        }
+    }
+
+
+    private func startSleepTimer(minutes: Int) {
+        sleepTimerTask?.cancel()
+        sleepMinutesRemaining = minutes
+        guard minutes > 0 else { return }
+        sleepTimerTask = Task { @MainActor in
+            var remaining = minutes
+            while remaining > 0 && !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                remaining -= 1
+                sleepMinutesRemaining = remaining
+            }
+            if !Task.isCancelled {
+                speech.stop()
+            }
+        }
+    }
+
+    private var inBookSearchSheet: some View {
+        let hits = vm.searchCachedChapters(query: searchQuery)
+        return NavigationStack {
+            List {
+                if searchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+                    Text("输入关键词搜索已缓存章节内容")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else if hits.isEmpty {
+                    Text("未找到匹配内容")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(hits) { hit in
+                        Button {
+                            speech.stop()
+                            vm.openChapterForReading(at: hit.chapterIndex)
+                            showSearchSheet = false
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(hit.chapterTitle).font(.subheadline.weight(.medium)).foregroundColor(.primary)
+                                Text(hit.snippet).font(.caption).foregroundColor(.secondary).lineLimit(2)
+                            }
+                        }
+                    }
+                }
+            }
+            .searchable(text: $searchQuery, prompt: "搜索已缓存章节")
+            .navigationTitle("书内搜索")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { showSearchSheet = false }
+                }
+            }
         }
     }
 
@@ -487,6 +601,18 @@ public struct CleanReaderView: View {
                 Toggle("缩进", isOn: $vm.readerSettings.firstLineIndent).font(.caption).fixedSize()
                 Toggle("常亮", isOn: $vm.readerSettings.keepScreenAwake).font(.caption).fixedSize()
                 Toggle("图片OCR", isOn: $vm.readerSettings.enableImageOCR).font(.caption).fixedSize()
+            }
+            HStack(spacing: 10) {
+                Text("翻页").font(.caption)
+                Picker("", selection: $vm.readerSettings.pageMode) {
+                    ForEach(ReaderPageMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 170)
+                Spacer()
+                Text("返回点右上角 ✕").font(.caption2).foregroundColor(.secondary)
             }
         }
         .padding(14)

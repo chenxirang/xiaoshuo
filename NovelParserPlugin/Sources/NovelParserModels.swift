@@ -224,6 +224,25 @@ public enum ReaderTheme: String, Codable, CaseIterable, Identifiable {
     public var id: String { rawValue }
 }
 
+
+// MARK: - 翻页模式
+public enum ReaderPageMode: String, Codable, CaseIterable, Identifiable {
+    case scroll = "滚动"
+    case tapPage = "点击翻页"
+    public var id: String { rawValue }
+}
+
+// MARK: - 书架条目（持久化保存到本地磁盘）
+public struct BookshelfBook: Codable, Identifiable, Equatable {
+    public var id: String { book.sourceURL.isEmpty ? book.id : book.sourceURL }
+    public var book: NovelBook
+    public var domain: String
+    public var contentSelector: String
+    public var cachedCount: Int
+    public var lastChapterIndex: Int
+    public var updatedAt: Date
+}
+
 public enum ChineseScriptMode: String, Codable, CaseIterable, Identifiable {
     case original = "原样"
     case simplified = "简"
@@ -244,6 +263,8 @@ public struct ReaderSettings: Codable, Equatable {
     public var keepScreenAwake: Bool = false
     public var enableImageOCR: Bool = true
     public var speechRate: Float = 0.50
+    public var pageMode: ReaderPageMode = .scroll
+    public var autoScrollSpeed: Double = 36
 
     public init() {}
 
@@ -372,5 +393,55 @@ public final class NovelStorage {
         }
         dict[bookKey] = list
         if let data = try? JSONEncoder().encode(dict) { UserDefaults.standard.set(data, forKey: bookmarksKey) }
+    }
+
+    // MARK: - 书架与章节正文磁盘持久化
+    private var bookshelfDir: URL {
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("GnoixNovelParser", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func safeFileName(for key: String) -> String {
+        let hash = key.utf8.reduce(UInt64(1469598103934665603)) { ($0 ^ UInt64($1)) &* 1099511628211 }
+        return String(format: "%016llx", hash)
+    }
+
+    public func loadBookshelf() -> [BookshelfBook] {
+        let url = bookshelfDir.appendingPathComponent("bookshelf.json")
+        guard let data = try? Data(contentsOf: url),
+              let list = try? JSONDecoder().decode([BookshelfBook].self, from: data) else { return [] }
+        return list.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    public func saveBookshelf(_ list: [BookshelfBook]) {
+        let url = bookshelfDir.appendingPathComponent("bookshelf.json")
+        if let data = try? JSONEncoder().encode(list) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    public func saveChapterCache(bookKey: String, contents: [String: String]) {
+        guard !bookKey.isEmpty else { return }
+        let url = bookshelfDir.appendingPathComponent("cache_\(safeFileName(for: bookKey)).json")
+        if let data = try? JSONEncoder().encode(contents) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    public func loadChapterCache(bookKey: String) -> [String: String] {
+        guard !bookKey.isEmpty else { return [:] }
+        let url = bookshelfDir.appendingPathComponent("cache_\(safeFileName(for: bookKey)).json")
+        guard let data = try? Data(contentsOf: url),
+              let dict = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
+        return dict
+    }
+
+    public func deleteChapterCache(bookKey: String) {
+        guard !bookKey.isEmpty else { return }
+        let url = bookshelfDir.appendingPathComponent("cache_\(safeFileName(for: bookKey)).json")
+        try? FileManager.default.removeItem(at: url)
     }
 }
