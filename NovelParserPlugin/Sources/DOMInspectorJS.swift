@@ -160,6 +160,13 @@ public enum DOMInspectorJS {
         try {
           clone.querySelectorAll(mergedRemove).forEach(n => n.remove());
         } catch (_) {}
+        clone.querySelectorAll('img').forEach(img => {
+          const rawSrc = img.getAttribute('data-src') || img.getAttribute('data-original') || img.getAttribute('data-echo') || img.getAttribute('src') || '';
+          if (!rawSrc || rawSrc.startsWith('data:image/svg')) { img.remove(); return; }
+          let abs = rawSrc;
+          try { abs = new URL(rawSrc, location.href).href; } catch (_) {}
+          img.replaceWith(document.createTextNode('\n__GNOIX_IMG__' + abs + '\n'));
+        });
         clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
         clone.querySelectorAll('p, div, h1, h2, h3, li').forEach(b => {
           b.appendChild(document.createTextNode('\n\n'));

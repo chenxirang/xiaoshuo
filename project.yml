@@ -45,3 +45,5 @@ targets:
       - sdk: SwiftUI.framework
       - sdk: UIKit.framework
       - sdk: WebKit.framework
+      - sdk: Vision.framework
+      - sdk: AVFoundation.framework

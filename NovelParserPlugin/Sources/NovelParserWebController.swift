@@ -39,6 +39,53 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
     @Published public var activeReaderError: String? = nil
     @Published public var isFetchingSingleChapter: Bool = false
 
+    // Legado 同款阅读设置、净化替换规则、书签
+    @Published public var readerSettings: ReaderSettings = NovelStorage.shared.loadReaderSettings() {
+        didSet { NovelStorage.shared.saveReaderSettings(readerSettings) }
+    }
+    @Published public var replaceRules: [ReplaceRule] = NovelStorage.shared.loadReplaceRules() {
+        didSet { NovelStorage.shared.saveReplaceRules(replaceRules) }
+    }
+    @Published public var bookmarks: [BookBookmark] = []
+
+    public var bookStorageKey: String {
+        book.sourceURL.isEmpty ? rule.domain : book.sourceURL
+    }
+
+    public func isBookmarked(at index: Int) -> Bool {
+        guard book.chapters.indices.contains(index) else { return false }
+        let u = book.chapters[index].url
+        return bookmarks.contains { $0.chapterURL == u }
+    }
+
+    public func toggleBookmark(at index: Int) {
+        guard book.chapters.indices.contains(index) else { return }
+        let ch = book.chapters[index]
+        if let existing = bookmarks.firstIndex(where: { $0.chapterURL == ch.url }) {
+            bookmarks.remove(at: existing)
+        } else {
+            bookmarks.insert(BookBookmark(chapterIndex: index, chapterTitle: ch.title, chapterURL: ch.url), at: 0)
+        }
+        NovelStorage.shared.saveBookmarks(bookmarks, bookKey: bookStorageKey)
+    }
+
+    public func loadBookMetaExtras() {
+        bookmarks = NovelStorage.shared.loadBookmarks(bookKey: bookStorageKey)
+        if let savedIdx = NovelStorage.shared.loadProgress(bookKey: bookStorageKey),
+           book.chapters.indices.contains(savedIdx) {
+            activeReaderIndex = savedIdx
+        }
+    }
+
+    public func forceRefetchCurrentChapter() {
+        guard book.chapters.indices.contains(activeReaderIndex) else { return }
+        let u = book.chapters[activeReaderIndex].url
+        chapterContents.removeValue(forKey: u)
+        fetchedURLs.remove(u)
+        errorURLs.removeValue(forKey: u)
+        openChapterForReading(at: activeReaderIndex)
+    }
+
     @Published public var statusMessage: String = "输入小说网站网址并打开，点击右上角「阅读模式」标记规则"
     @Published public var previewText: String = ""
 
@@ -331,6 +378,7 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
                 if !self.book.chapters.isEmpty {
                     self.batchStartChapter = 1
                     self.batchEndChapter = min(self.book.chapters.count, max(20, self.batchEndChapter))
+                    self.loadBookMetaExtras()
                 }
                 let sample = self.book.chapters.prefix(6).map { "\($0.index). \($0.title)" }.joined(separator: "\n")
                 self.previewText = "共抓取 \(pageNum) 页 / \(self.book.chapters.count) 章\n" + sample
@@ -482,7 +530,14 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
                         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             needsFallback = true
                         } else {
-                            chapterContents[url] = text
+                            let resolved = await ImageOCRHelper.resolveImagePlaceholders(
+                                in: text,
+                                enableOCR: readerSettings.enableImageOCR,
+                                userAgent: scraper.userAgent,
+                                referer: scraper.referer,
+                                cookies: allCookies
+                            )
+                            chapterContents[url] = resolved.isEmpty ? text : resolved
                             fetchedURLs.insert(url)
                             errorURLs.removeValue(forKey: url)
                         }
@@ -533,6 +588,7 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
     public func openChapterForReading(at index: Int) {
         guard book.chapters.indices.contains(index) else { return }
         activeReaderIndex = index
+        NovelStorage.shared.saveProgress(bookKey: bookStorageKey, chapterIndex: index)
         let url = book.chapters[index].url
 
         if let cached = chapterContents[url], !cached.isEmpty {
@@ -612,8 +668,15 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
                 removeSelectors: removeSel,
                 nextPageSelector: nextSel
             )
-            if !parsed.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                chapterContents[urlString] = parsed.content
+            let resolved = await ImageOCRHelper.resolveImagePlaceholders(
+                in: parsed.content,
+                enableOCR: readerSettings.enableImageOCR,
+                userAgent: scraper.userAgent,
+                referer: scraper.referer,
+                cookies: cookies
+            )
+            if !resolved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                chapterContents[urlString] = resolved
                 fetchedURLs.insert(urlString)
                 errorURLs.removeValue(forKey: urlString)
                 return
@@ -640,7 +703,10 @@ public final class NovelParserViewModel: NSObject, ObservableObject {
         let name = (book.title.isEmpty ? "novel" : book.title).replacingOccurrences(of: "/", with: "_")
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(name).txt")
         do {
-            try book.renderTXT(contents: chapterContents).write(to: url, atomically: true, encoding: .utf8)
+            let settings = readerSettings
+            let activeRules = replaceRules
+            try book.renderTXT(contents: chapterContents, transform: { settings.formatText($0, rules: activeRules) })
+                .write(to: url, atomically: true, encoding: .utf8)
             return url
         } catch {
             statusMessage = "导出 TXT 失败：\(error.localizedDescription)"
@@ -772,6 +838,13 @@ private final class FastChapterScraper {
           if (!el) return '';
           const clone = el.cloneNode(true);
           try { clone.querySelectorAll(mergedRemove).forEach(n => n.remove()); } catch (_) {}
+          clone.querySelectorAll('img').forEach(img => {
+            const rawSrc = img.getAttribute('data-src') || img.getAttribute('data-original') || img.getAttribute('data-echo') || img.getAttribute('src') || '';
+            if (!rawSrc || rawSrc.startsWith('data:image/svg')) { img.remove(); return; }
+            let abs = rawSrc;
+            try { abs = new URL(rawSrc, baseURL).href; } catch (_) {}
+            img.replaceWith(doc.createTextNode('\n__GNOIX_IMG__' + abs + '\n'));
+          });
           clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
           clone.querySelectorAll('p, div, h1, h2, h3, li').forEach(b => b.appendChild(doc.createTextNode('\n\n')));
           return norm(clone.textContent || '');

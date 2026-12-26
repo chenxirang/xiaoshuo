@@ -106,8 +106,8 @@ public struct NovelSiteRule: Codable, Identifiable, Equatable {
     public func selector(for field: PickField) -> String {
         switch field {
         case .bookTitle: return titleSelector
-        case .author: authorSelector
-        case .intro: introSelector
+        case .author: return authorSelector
+        case .intro: return introSelector
         case .chapterList: return chapterLinkSelector
         case .catalogNextPage: return catalogNextPageSelector
         case .contentBody: return contentSelector
@@ -117,7 +117,7 @@ public struct NovelSiteRule: Codable, Identifiable, Equatable {
     }
 }
 
-// MARK: - 章节元数据（轻量化，避免列表滚动/预加载刷新卡顿）
+// MARK: - 章节元数据（轻量化，避免列表滚动/预加载卡顿）
 public struct NovelChapter: Codable, Identifiable, Equatable {
     public var id: String { url }
     public var index: Int
@@ -141,7 +141,7 @@ public struct NovelBook: Codable, Identifiable, Equatable {
         self.domain = domain
     }
 
-    public func renderTXT(contents: [String: String]) -> String {
+    public func renderTXT(contents: [String: String], transform: (String) -> String) -> String {
         var lines: [String] = []
         if !title.isEmpty { lines.append(title) }
         if !author.isEmpty { lines.append("作者：\(author)") }
@@ -156,14 +156,15 @@ public struct NovelBook: Codable, Identifiable, Equatable {
             lines.append("")
             lines.append(ch.title)
             lines.append("")
-            lines.append(contents[ch.url] ?? "（未抓取正文）")
+            let raw = contents[ch.url] ?? "（未抓取正文）"
+            lines.append(transform(raw))
             lines.append("")
         }
         return lines.joined(separator: "\n")
     }
 }
 
-// MARK: - 导出用完整结构（包含正文）
+// MARK: - 导出用完整结构
 public struct NovelExportPayload: Codable {
     public struct ExportChapter: Codable {
         public let index: Int
@@ -178,9 +179,44 @@ public struct NovelExportPayload: Codable {
     public let chapters: [ExportChapter]
 }
 
-// MARK: - 阅读模式背景主题
-public enum ReaderTheme: String, CaseIterable, Identifiable {
+// MARK: - 书签（对标 Legado 书签）
+public struct BookBookmark: Codable, Identifiable, Equatable {
+    public var id: String { chapterURL }
+    public var chapterIndex: Int
+    public var chapterTitle: String
+    public var chapterURL: String
+    public var createdAt: Date = Date()
+}
+
+// MARK: - 净化替换规则（对标 Legado replaceRule）
+public struct ReplaceRule: Codable, Identifiable, Equatable {
+    public var id: UUID = UUID()
+    public var name: String
+    public var pattern: String
+    public var replacement: String
+    public var isRegex: Bool
+    public var isEnabled: Bool = true
+
+    public init(name: String, pattern: String, replacement: String = "", isRegex: Bool = false, isEnabled: Bool = true) {
+        self.id = UUID()
+        self.name = name
+        self.pattern = pattern
+        self.replacement = replacement
+        self.isRegex = isRegex
+        self.isEnabled = isEnabled
+    }
+
+    public static let defaults: [ReplaceRule] = [
+        ReplaceRule(name: "收藏提示语", pattern: #"(请|天才一秒)?记住本站地址[^\n]{0,40}"#, replacement: "", isRegex: true, isEnabled: true),
+        ReplaceRule(name: "本章未完", pattern: #"[\(（]?本章未完[，,。、\s]*点击下一页[^\n\）\)]*[\)）]?"#, replacement: "", isRegex: true, isEnabled: true),
+        ReplaceRule(name: "推广域名", pattern: #"(www\.)?[a-zA-Z0-9-]+\.(com|cn|net|org|cc|la|vip|top)\s*(最新章节|全文阅读)?"#, replacement: "", isRegex: true, isEnabled: false)
+    ]
+}
+
+// MARK: - 阅读模式背景主题 & 简繁转换
+public enum ReaderTheme: String, Codable, CaseIterable, Identifiable {
     case paper = "纸色"
+    case parchment = "羊皮"
     case green = "护眼"
     case gray = "浅灰"
     case night = "夜间"
@@ -188,18 +224,85 @@ public enum ReaderTheme: String, CaseIterable, Identifiable {
     public var id: String { rawValue }
 }
 
-// MARK: - 持久化存储（按域名保存规则）
+public enum ChineseScriptMode: String, Codable, CaseIterable, Identifiable {
+    case original = "原样"
+    case simplified = "简"
+    case traditional = "繁"
+
+    public var id: String { rawValue }
+}
+
+// MARK: - 持久化阅读排版设置（对标 Legado readConfig）
+public struct ReaderSettings: Codable, Equatable {
+    public var fontSize: Double = 18
+    public var lineSpacing: Double = 8
+    public var paragraphSpacing: Double = 12
+    public var horizontalPadding: Double = 22
+    public var firstLineIndent: Bool = true
+    public var theme: ReaderTheme = .paper
+    public var scriptMode: ChineseScriptMode = .original
+    public var keepScreenAwake: Bool = false
+    public var enableImageOCR: Bool = true
+    public var speechRate: Float = 0.50
+
+    public init() {}
+
+    public func formatText(_ raw: String, rules: [ReplaceRule]) -> String {
+        var text = raw
+        // 1. 应用净化替换规则
+        for rule in rules where rule.isEnabled && !rule.pattern.isEmpty {
+            if rule.isRegex {
+                if let regex = try? NSRegularExpression(pattern: rule.pattern, options: [.caseInsensitive]) {
+                    let range = NSRange(text.startIndex..., in: text)
+                    text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: rule.replacement)
+                }
+            } else {
+                text = text.replacingOccurrences(of: rule.pattern, with: rule.replacement)
+            }
+        }
+        // 2. 简繁转换（系统原生 StringTransform）
+        switch scriptMode {
+        case .simplified:
+            if let converted = text.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) {
+                text = converted
+            }
+        case .traditional:
+            if let converted = text.applyingTransform(StringTransform("Simplified-Traditional"), reverse: false) {
+                text = converted
+            }
+        case .original:
+            break
+        }
+        // 3. 清理多余空行
+        text = text.replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text
+    }
+
+    public func paragraphs(from raw: String, rules: [ReplaceRule]) -> [String] {
+        let cleaned = formatText(raw, rules: rules)
+        return cleaned
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map { firstLineIndent ? "　　\($0)" : $0 }
+    }
+}
+
+// MARK: - 持久化存储（规则 / 排版设置 / 净化规则 / 书签 / 阅读进度）
 public final class NovelStorage {
     public static let shared = NovelStorage()
     private let rulesKey = "gnoix.novelparser.rules.v1"
+    private let readerSettingsKey = "gnoix.novelparser.readersettings.v1"
+    private let replaceRulesKey = "gnoix.novelparser.replacerules.v1"
+    private let progressKey = "gnoix.novelparser.progress.v1"
+    private let bookmarksKey = "gnoix.novelparser.bookmarks.v1"
 
     private init() {}
 
     public func loadRules() -> [String: NovelSiteRule] {
         guard let data = UserDefaults.standard.data(forKey: rulesKey),
-              let dict = try? JSONDecoder().decode([String: NovelSiteRule].self, from: data) else {
-            return [:]
-        }
+              let dict = try? JSONDecoder().decode([String: NovelSiteRule].self, from: data) else { return [:] }
         return dict
     }
 
@@ -207,21 +310,67 @@ public final class NovelStorage {
         guard !rule.domain.isEmpty else { return }
         var all = loadRules()
         all[rule.domain] = rule
-        if let data = try? JSONEncoder().encode(all) {
-            UserDefaults.standard.set(data, forKey: rulesKey)
-        }
+        if let data = try? JSONEncoder().encode(all) { UserDefaults.standard.set(data, forKey: rulesKey) }
     }
 
     public func deleteRule(domain: String) {
         var all = loadRules()
         all.removeValue(forKey: domain)
-        if let data = try? JSONEncoder().encode(all) {
-            UserDefaults.standard.set(data, forKey: rulesKey)
-        }
+        if let data = try? JSONEncoder().encode(all) { UserDefaults.standard.set(data, forKey: rulesKey) }
     }
 
     public func rule(for url: URL?) -> NovelSiteRule? {
         guard let host = url?.host?.lowercased(), !host.isEmpty else { return nil }
         return loadRules()[host]
+    }
+
+    public func loadReaderSettings() -> ReaderSettings {
+        guard let data = UserDefaults.standard.data(forKey: readerSettingsKey),
+              let s = try? JSONDecoder().decode(ReaderSettings.self, from: data) else { return ReaderSettings() }
+        return s
+    }
+
+    public func saveReaderSettings(_ settings: ReaderSettings) {
+        if let data = try? JSONEncoder().encode(settings) { UserDefaults.standard.set(data, forKey: readerSettingsKey) }
+    }
+
+    public func loadReplaceRules() -> [ReplaceRule] {
+        guard let data = UserDefaults.standard.data(forKey: replaceRulesKey),
+              let list = try? JSONDecoder().decode([ReplaceRule].self, from: data) else { return ReplaceRule.defaults }
+        return list
+    }
+
+    public func saveReplaceRules(_ rules: [ReplaceRule]) {
+        if let data = try? JSONEncoder().encode(rules) { UserDefaults.standard.set(data, forKey: replaceRulesKey) }
+    }
+
+    public func saveProgress(bookKey: String, chapterIndex: Int) {
+        guard !bookKey.isEmpty else { return }
+        var dict = UserDefaults.standard.dictionary(forKey: progressKey) as? [String: Int] ?? [:]
+        dict[bookKey] = chapterIndex
+        UserDefaults.standard.set(dict, forKey: progressKey)
+    }
+
+    public func loadProgress(bookKey: String) -> Int? {
+        guard !bookKey.isEmpty else { return nil }
+        let dict = UserDefaults.standard.dictionary(forKey: progressKey) as? [String: Int] ?? [:]
+        return dict[bookKey]
+    }
+
+    public func loadBookmarks(bookKey: String) -> [BookBookmark] {
+        guard let data = UserDefaults.standard.data(forKey: bookmarksKey),
+              let dict = try? JSONDecoder().decode([String: [BookBookmark]].self, from: data) else { return [] }
+        return dict[bookKey] ?? []
+    }
+
+    public func saveBookmarks(_ list: [BookBookmark], bookKey: String) {
+        guard !bookKey.isEmpty else { return }
+        var dict: [String: [BookBookmark]] = [:]
+        if let data = UserDefaults.standard.data(forKey: bookmarksKey),
+           let existing = try? JSONDecoder().decode([String: [BookBookmark]].self, from: data) {
+            dict = existing
+        }
+        dict[bookKey] = list
+        if let data = try? JSONEncoder().encode(dict) { UserDefaults.standard.set(data, forKey: bookmarksKey) }
     }
 }
