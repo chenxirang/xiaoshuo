@@ -14,16 +14,7 @@ public enum ParseStep: Int, CaseIterable, Identifiable {
         case .detail: return "1.详情页"
         case .catalog: return "2.目录页"
         case .content: return "3.正文页"
-        case .result: return "4.结果导出"
-        }
-    }
-
-    public var tip: String {
-        switch self {
-        case .detail: return "先浏览到小说详情页，开启「定位」点击书名/作者/简介元素，再点抓取。"
-        case .catalog: return "手动打开小说目录页，开启「定位」点击任意一章标题，系统会自动匹配整页目录。"
-        case .content: return "手动打开任意一章正文页，开启「定位」点击正文区域，即可预览或批量抓取全部章节。"
-        case .result: return "已抓取的小说简介、目录与正文，可预览阅读或导出为 TXT / JSON。"
+        case .result: return "4.阅读导出"
         }
     }
 }
@@ -33,24 +24,38 @@ public enum PickField: String, CaseIterable, Identifiable {
     case bookTitle = "书名"
     case author = "作者"
     case intro = "简介"
-    case chapterList = "章节链接"
-    case catalogNextPage = "目录下一页(可选)"
-    case contentBody = "正文内容"
-    case nextPage = "下一页(可选)"
+    case chapterList = "目录列表"
+    case catalogNextPage = "目录下一页"
+    case contentBody = "章节正文"
+    case prevPage = "上一页"
+    case nextPage = "下一页"
 
     public var id: String { rawValue }
+
+    public var markerBanner: String {
+        switch self {
+        case .bookTitle: return "标记书名"
+        case .author: return "标记作者"
+        case .intro: return "标记简介"
+        case .chapterList: return "标记目录列表"
+        case .catalogNextPage: return "标记目录下一页"
+        case .contentBody: return "标记章节正文"
+        case .prevPage: return "标记上一页"
+        case .nextPage: return "标记下一页"
+        }
+    }
 
     public static func fields(for step: ParseStep) -> [PickField] {
         switch step {
         case .detail: return [.bookTitle, .author, .intro]
         case .catalog: return [.chapterList, .catalogNextPage]
-        case .content: return [.contentBody, .nextPage]
+        case .content: return [.contentBody, .prevPage, .nextPage]
         case .result: return []
         }
     }
 }
 
-// MARK: - 站点解析规则（按域名保存）
+// MARK: - 站点解析规则（按域名保存，向后兼容旧规则）
 public struct NovelSiteRule: Codable, Identifiable, Equatable {
     public var id: String { domain }
     public var domain: String
@@ -60,6 +65,7 @@ public struct NovelSiteRule: Codable, Identifiable, Equatable {
     public var chapterLinkSelector: String = ""
     public var catalogNextPageSelector: String = ""
     public var contentSelector: String = ""
+    public var prevPageSelector: String = ""
     public var nextPageSelector: String = ""
     public var removeSelectors: String = "script, style, ins, .ads, .ad, [id*='ad']"
     public var updatedAt: Date = Date()
@@ -77,6 +83,7 @@ public struct NovelSiteRule: Codable, Identifiable, Equatable {
         chapterLinkSelector = try c.decodeIfPresent(String.self, forKey: .chapterLinkSelector) ?? ""
         catalogNextPageSelector = try c.decodeIfPresent(String.self, forKey: .catalogNextPageSelector) ?? ""
         contentSelector = try c.decodeIfPresent(String.self, forKey: .contentSelector) ?? ""
+        prevPageSelector = try c.decodeIfPresent(String.self, forKey: .prevPageSelector) ?? ""
         nextPageSelector = try c.decodeIfPresent(String.self, forKey: .nextPageSelector) ?? ""
         removeSelectors = try c.decodeIfPresent(String.self, forKey: .removeSelectors) ?? "script, style, ins, .ads, .ad, [id*='ad']"
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
@@ -90,6 +97,7 @@ public struct NovelSiteRule: Codable, Identifiable, Equatable {
         case .chapterList: chapterLinkSelector = selector
         case .catalogNextPage: catalogNextPageSelector = selector
         case .contentBody: contentSelector = selector
+        case .prevPage: prevPageSelector = selector
         case .nextPage: nextPageSelector = selector
         }
         updatedAt = Date()
@@ -98,29 +106,23 @@ public struct NovelSiteRule: Codable, Identifiable, Equatable {
     public func selector(for field: PickField) -> String {
         switch field {
         case .bookTitle: return titleSelector
-        case .author: return authorSelector
-        case .intro: return introSelector
+        case .author: authorSelector
+        case .intro: introSelector
         case .chapterList: return chapterLinkSelector
         case .catalogNextPage: return catalogNextPageSelector
         case .contentBody: return contentSelector
+        case .prevPage: return prevPageSelector
         case .nextPage: return nextPageSelector
         }
     }
 }
 
-// MARK: - 章节与书籍数据
+// MARK: - 章节元数据（轻量化，避免列表滚动/预加载刷新卡顿）
 public struct NovelChapter: Codable, Identifiable, Equatable {
     public var id: String { url }
     public var index: Int
     public var title: String
     public var url: String
-    public var content: String?
-    public var error: String?
-
-    public var isFetched: Bool {
-        if let content, !content.isEmpty { return true }
-        return false
-    }
 }
 
 public struct NovelBook: Codable, Identifiable, Equatable {
@@ -139,11 +141,7 @@ public struct NovelBook: Codable, Identifiable, Equatable {
         self.domain = domain
     }
 
-    public var fetchedCount: Int {
-        chapters.filter(\.isFetched).count
-    }
-
-    public func renderTXT() -> String {
+    public func renderTXT(contents: [String: String]) -> String {
         var lines: [String] = []
         if !title.isEmpty { lines.append(title) }
         if !author.isEmpty { lines.append("作者：\(author)") }
@@ -158,14 +156,39 @@ public struct NovelBook: Codable, Identifiable, Equatable {
             lines.append("")
             lines.append(ch.title)
             lines.append("")
-            lines.append(ch.content ?? "（未抓取正文）")
+            lines.append(contents[ch.url] ?? "（未抓取正文）")
             lines.append("")
         }
         return lines.joined(separator: "\n")
     }
 }
 
-// MARK: - 持久化存储（规则与书籍）
+// MARK: - 导出用完整结构（包含正文）
+public struct NovelExportPayload: Codable {
+    public struct ExportChapter: Codable {
+        public let index: Int
+        public let title: String
+        public let url: String
+        public let content: String?
+    }
+    public let title: String
+    public let author: String
+    public let intro: String
+    public let sourceURL: String
+    public let chapters: [ExportChapter]
+}
+
+// MARK: - 阅读模式背景主题
+public enum ReaderTheme: String, CaseIterable, Identifiable {
+    case paper = "纸色"
+    case green = "护眼"
+    case gray = "浅灰"
+    case night = "夜间"
+
+    public var id: String { rawValue }
+}
+
+// MARK: - 持久化存储（按域名保存规则）
 public final class NovelStorage {
     public static let shared = NovelStorage()
     private let rulesKey = "gnoix.novelparser.rules.v1"
@@ -181,8 +204,17 @@ public final class NovelStorage {
     }
 
     public func saveRule(_ rule: NovelSiteRule) {
+        guard !rule.domain.isEmpty else { return }
         var all = loadRules()
         all[rule.domain] = rule
+        if let data = try? JSONEncoder().encode(all) {
+            UserDefaults.standard.set(data, forKey: rulesKey)
+        }
+    }
+
+    public func deleteRule(domain: String) {
+        var all = loadRules()
+        all.removeValue(forKey: domain)
         if let data = try? JSONEncoder().encode(all) {
             UserDefaults.standard.set(data, forKey: rulesKey)
         }

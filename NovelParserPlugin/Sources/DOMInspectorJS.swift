@@ -1,9 +1,8 @@
 import Foundation
 
-/// 注入到 WKWebView 的手动定位与自动抓取 JS 脚本
+/// 注入到 WKWebView 的手动定位（支持 扩大/缩小/确定/取消）与自动抓取 JS 脚本
 public enum DOMInspectorJS {
 
-    /// 注入一次性初始化脚本：点击元素高亮、生成 CSS 选择器、列表/正文自动泛化、抓取方法
     public static let bootstrapScript = #"""
     (function() {
       if (window.__gnoixNP) return;
@@ -14,12 +13,12 @@ public enum DOMInspectorJS {
         .__gnoix-np-picked {
           outline: 3px solid #007AFF !important;
           outline-offset: -2px !important;
-          background-color: rgba(0, 122, 255, 0.14) !important;
+          background-color: rgba(0, 122, 255, 0.20) !important;
         }
         .__gnoix-np-preview {
           outline: 2px dashed #34C759 !important;
           outline-offset: -1px !important;
-          background-color: rgba(52, 199, 89, 0.10) !important;
+          background-color: rgba(52, 199, 89, 0.12) !important;
         }
       `;
       (document.head || document.documentElement).appendChild(style);
@@ -42,7 +41,6 @@ public enum DOMInspectorJS {
         );
       }
 
-      // 为单个元素生成尽可能稳健的 CSS 选择器
       function buildUniqueSelector(el) {
         if (!el || el.nodeType !== 1) return '';
         if (el.id && /^[a-zA-Z][\w-]*$/.test(el.id)) {
@@ -80,7 +78,6 @@ public enum DOMInspectorJS {
         return parts.join(' > ');
       }
 
-      // 针对目录页：当用户点击某一条章节链接时，自动泛化出覆盖整页同类章节的选择器
       function buildListSelector(target) {
         const anchor = target.closest('a') || target;
         const tag = anchor.tagName.toLowerCase();
@@ -96,8 +93,7 @@ public enum DOMInspectorJS {
             parts.unshift('#' + escapeIdent(cur.id));
             break;
           } else if (classes.length > 0) {
-            const c = '.' + classes[0];
-            parts.unshift(cur.tagName.toLowerCase() + c);
+            parts.unshift(cur.tagName.toLowerCase() + '.' + escapeIdent(classes[0]));
           } else {
             parts.unshift(cur.tagName.toLowerCase());
           }
@@ -114,10 +110,7 @@ public enum DOMInspectorJS {
         return parts.join(' ') || tag;
       }
 
-      // 针对正文页：点击任意一段/一句时，自动上探到整章正文容器或泛化同类段落选择器
       function buildContentSelector(target) {
-        // 策略 1：若点击的是带 class 的段落内元素（如起点 span.content-text），
-        // 且全页有 >= 3 个相同选择器元素，直接泛化匹配所有段落！
         const tag = target.tagName.toLowerCase();
         const targetClasses = getCleanClasses(target);
         if ((tag === 'span' || tag === 'p' || tag === 'div') && targetClasses.length > 0) {
@@ -128,33 +121,25 @@ public enum DOMInspectorJS {
               let totalLen = 0;
               nodes.forEach(n => totalLen += (n.innerText || n.textContent || '').trim().length);
               if (totalLen >= 150) {
-                return { selector: sameClassSel, previewEl: null, matchedCount: nodes.length };
+                return { selector: sameClassSel, el: target, count: nodes.length };
               }
             }
           } catch (_) {}
         }
 
-        // 策略 2：向上寻找包含多个 <p> 或正文长度充足的最近块级容器（如 <main>, <article>, #content）
         let cur = target;
         while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement) {
           const ctag = cur.tagName.toLowerCase();
-          const isContainer = ['div', 'article', 'main', 'section'].includes(ctag);
-          if (isContainer) {
+          if (['div', 'article', 'main', 'section'].includes(ctag)) {
             const pCount = cur.querySelectorAll('p').length;
             const textLen = (cur.innerText || cur.textContent || '').trim().length;
             if (pCount >= 2 || textLen >= 300) {
-              // 优先返回整章容器内的 p 集合，或容器自身
-              if (cur.id && /^[a-zA-Z][\w-]*$/.test(cur.id)) {
-                return { selector: '#' + escapeIdent(cur.id), previewEl: cur, matchedCount: 1 };
-              }
-              const sel = buildUniqueSelector(cur);
-              return { selector: sel, previewEl: cur, matchedCount: 1 };
+              return { selector: buildUniqueSelector(cur), el: cur, count: 1 };
             }
           }
           cur = cur.parentElement;
         }
-
-        return { selector: buildUniqueSelector(target), previewEl: target, matchedCount: 1 };
+        return { selector: buildUniqueSelector(target), el: target, count: 1 };
       }
 
       function normalizeText(raw) {
@@ -184,8 +169,41 @@ public enum DOMInspectorJS {
 
       const state = {
         pickMode: false,
-        mode: 'single' // 'single' | 'list' | 'content'
+        mode: 'single', // 'single' | 'list' | 'content'
+        currentEl: null,
+        currentSelector: '',
+        history: []
       };
+
+      function emitPreview(selector, el, matched, stage) {
+        const previewText = matched.length > 1
+          ? normalizeText(matched.slice(0, 3).map(n => n.innerText || n.textContent || '').join(' / ')).slice(0, 120)
+          : normalizeText((el && (el.innerText || el.textContent)) || '').slice(0, 120);
+
+        window.webkit.messageHandlers.gnoixNP.postMessage({
+          type: stage, // 'preview' | 'picked'
+          selector: selector,
+          tag: el ? el.tagName.toLowerCase() : '',
+          text: previewText,
+          href: (el && el.href) || '',
+          matchCount: matched.length
+        });
+      }
+
+      function applyElementSelection(el, selector, stage) {
+        clearHighlights();
+        let matched = [];
+        try { matched = Array.from(document.querySelectorAll(selector)); } catch (_) {}
+        if (matched.length > 1) {
+          matched.slice(0, 150).forEach(n => n.classList.add('__gnoix-np-preview'));
+          if (el) el.classList.add('__gnoix-np-picked');
+        } else if (el) {
+          el.classList.add('__gnoix-np-picked');
+        }
+        state.currentEl = el;
+        state.currentSelector = selector;
+        emitPreview(selector, el, matched, stage);
+      }
 
       document.addEventListener('click', function(e) {
         if (!state.pickMode) return;
@@ -193,47 +211,20 @@ public enum DOMInspectorJS {
         e.stopPropagation();
         e.stopImmediatePropagation();
 
-        clearHighlights();
+        state.history = [];
         let el = e.target;
         let selector = '';
-        let matched = [];
-
         if (state.mode === 'list') {
           el = e.target.closest('a') || e.target;
           selector = buildListSelector(el);
-          try { matched = Array.from(document.querySelectorAll(selector)); } catch (_) {}
-          matched.slice(0, 120).forEach(n => n.classList.add('__gnoix-np-preview'));
-          el.classList.add('__gnoix-np-picked');
         } else if (state.mode === 'content') {
-          const picked = buildContentSelector(e.target);
-          selector = picked.selector;
-          try { matched = Array.from(document.querySelectorAll(selector)); } catch (_) {}
-          if (matched.length > 1) {
-            matched.slice(0, 200).forEach(n => n.classList.add('__gnoix-np-preview'));
-            el.classList.add('__gnoix-np-picked');
-          } else {
-            const hl = picked.previewEl || el;
-            hl.classList.add('__gnoix-np-picked');
-            el = hl;
-          }
+          const res = buildContentSelector(e.target);
+          el = res.el;
+          selector = res.selector;
         } else {
           selector = buildUniqueSelector(el);
-          try { matched = Array.from(document.querySelectorAll(selector)); } catch (_) {}
-          el.classList.add('__gnoix-np-picked');
         }
-
-        const previewText = matched.length > 1
-          ? normalizeText(matched.slice(0, 5).map(n => n.innerText || n.textContent || '').join('\n')).slice(0, 240)
-          : normalizeText(el.innerText || el.textContent || '').slice(0, 240);
-
-        window.webkit.messageHandlers.gnoixNP.postMessage({
-          type: 'picked',
-          selector: selector,
-          tag: el.tagName.toLowerCase(),
-          text: previewText,
-          href: el.href || '',
-          matchCount: matched.length
-        });
+        applyElementSelection(el, selector, 'preview');
       }, true);
 
       window.__gnoixNP = {
@@ -244,7 +235,43 @@ public enum DOMInspectorJS {
           } else {
             state.mode = mode ? 'list' : 'single';
           }
-          if (!enabled) clearHighlights();
+          if (!enabled) {
+            state.currentEl = null;
+            state.currentSelector = '';
+            state.history = [];
+            clearHighlights();
+          }
+        },
+        expand() {
+          if (!state.currentEl) return;
+          const parent = state.currentEl.parentElement;
+          if (!parent || parent === document.documentElement) return;
+          state.history.push({ el: state.currentEl, selector: state.currentSelector });
+          const nextSel = state.mode === 'list' ? buildListSelector(parent) : buildUniqueSelector(parent);
+          applyElementSelection(parent, nextSel, 'preview');
+        },
+        shrink() {
+          if (state.history.length === 0) return;
+          const prev = state.history.pop();
+          applyElementSelection(prev.el, prev.selector, 'preview');
+        },
+        confirmSelection() {
+          if (!state.currentSelector) return;
+          let matched = [];
+          try { matched = Array.from(document.querySelectorAll(state.currentSelector)); } catch (_) {}
+          emitPreview(state.currentSelector, state.currentEl, matched, 'picked');
+          state.pickMode = false;
+          state.currentEl = null;
+          state.currentSelector = '';
+          state.history = [];
+          clearHighlights();
+        },
+        cancelSelection() {
+          state.pickMode = false;
+          state.currentEl = null;
+          state.currentSelector = '';
+          state.history = [];
+          clearHighlights();
         },
         highlight(selector) {
           clearHighlights();
@@ -252,6 +279,9 @@ public enum DOMInspectorJS {
           try {
             const nodes = document.querySelectorAll(selector);
             nodes.forEach((n, i) => { if (i < 200) n.classList.add('__gnoix-np-preview'); });
+            if (nodes.length > 0) {
+              nodes[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
             return nodes.length;
           } catch (_) {
             return 0;
